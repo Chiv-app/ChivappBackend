@@ -280,12 +280,32 @@ def compute_musician_earnings(
     items: list[MusicianEarningsItem] = []
     debts: list[MusicianDebtItem] = []
 
+    bookings_with_accredited_payment = {
+        p.booking_id
+        for p in payments
+        if p.status in {PaymentStatus.retained, PaymentStatus.released}
+        and (p.payment_type or "").lower() != "refund"
+    }
+
     for payment in payments:
         booking = booking_by_id.get(payment.booking_id)
         if not booking:
             continue
         is_refund_row = (payment.payment_type or "").lower() == "refund"
         eff_status = effective_status_by_id[booking.id]
+
+        # Ocultar intentos obsoletos/fallidos si esa misma reserva ya tiene un pago acreditado
+        # o ya finalizó/canceló (evita duplicados en Transferidas + Sin acreditar).
+        if not is_refund_row and payment.status in {
+            PaymentStatus.initiated,
+            PaymentStatus.failed,
+        }:
+            if (
+                booking.id in bookings_with_accredited_payment
+                or eff_status in {BookingStatus.completed, BookingStatus.cancelled}
+            ):
+                continue
+
         amount_dec = (
             Decimal(str(payment.amount or 0))
             if is_refund_row
