@@ -22,7 +22,9 @@ RESERVED_HANDLES = frozenset(
         "admin", "administrador", "administrator", "root", "soporte", "support", "ayuda", "help",
         "chivapp", "chiv", "chiv-app", "chivapp-oficial", "equipo", "team", "staff", "oficial",
         "api", "app", "www", "login", "logout", "registro", "register", "signup", "signin",
-        "musicians", "musicos", "musician", "contractor", "contratante", "pay", "invite",
+        "musicians", "musicos", "musician", "contractor", "contractors", "contratante", "p", "pay", "invite",
+        "legal", "share", "cotizacion-multiple", "calendar-callback", "complete-role",
+        "forgot-password", "reset-password", "set-password", "verify-email", "magic-link",
         "perfil", "profile", "dashboard", "uploads", "static", "terminos", "privacidad",
         "mercadopago", "mercado-pago", "yape", "plin", "null", "undefined", "none",
     }

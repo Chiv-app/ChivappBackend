@@ -420,7 +420,7 @@ def tool_create_booking_link(turn: AgentTurn, _args: dict[str, Any]) -> dict[str
     )
     frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
     turn.booking_link = link
-    turn.booking_link_url = f"{frontend_base}/pay/{link.token}"
+    turn.booking_link_url = f"{frontend_base}/p/{link.token}"
     turn.conversation.status = "link_sent"
     return {
         "enlace": turn.booking_link_url,
@@ -679,7 +679,7 @@ def run_agent_turn(
         existing = db.get(BookingLink, conversation.last_booking_link_id)
         if existing is not None:
             frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
-            allowed_urls.append(f"{frontend_base}/pay/{existing.token}")
+            allowed_urls.append(f"{frontend_base}/p/{existing.token}")
     if turn.booking_link_url:
         allowed_urls.append(turn.booking_link_url)
     problems = assistant_guard.check_reply(

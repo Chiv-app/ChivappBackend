@@ -2104,7 +2104,7 @@ def process_assistant_turn(
             source="assistant_whatsapp" if channel_type == "whatsapp" else "assistant_simulator",
         )
         frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
-        booking_link_url = f"{frontend_base}/pay/{booking_link.token}"
+        booking_link_url = f"{frontend_base}/p/{booking_link.token}"
         conversation.status = "link_sent"
 
     # 8. Generar respuesta del asistente y guardarla en el historial

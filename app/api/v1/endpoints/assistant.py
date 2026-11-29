@@ -257,7 +257,7 @@ def simulate_assistant_turn(
         link = db.get(BookingLink, conv.last_booking_link_id)
 
     frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
-    link_url = f"{frontend_base}/pay/{link.token}" if link else None
+    link_url = f"{frontend_base}/p/{link.token}" if link else None
 
     return AssistantChatTurnOut(
         conversation_id=conv.id,
