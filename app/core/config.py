@@ -62,6 +62,8 @@ class Settings(BaseSettings):
     META_WHATSAPP_CONFIG_ID: str = ""
     META_WHATSAPP_VERIFY_TOKEN: str = "chivapp-whatsapp-verify"
     META_GRAPH_API_VERSION: str = "v25.0"  # la que muestra el panel de Meta (cURL de API Setup) al 2026-11-30
+    WHATSAPP_DEBOUNCE_SECONDS: float = Field(default=3.5, ge=0.0, le=15.0)
+    WHATSAPP_DEBOUNCE_MAX_WAIT_SECONDS: float = Field(default=10.0, ge=0.0, le=30.0)
     # Must match the browser-facing API base (Next.js proxy in local/dev).
     OAUTH_REDIRECT_BASE_URL: str = "http://localhost:3000/api/v1"
     FRONTEND_URL: str = "http://localhost:3000"

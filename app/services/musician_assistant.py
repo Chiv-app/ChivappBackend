@@ -2028,6 +2028,7 @@ def process_assistant_turn(
                 "quote": agent_res.get("quote"),
                 "booking_link": agent_link,
                 "booking_link_url": agent_res.get("booking_link_url"),
+                "whatsapp_actions": agent_res.get("whatsapp_actions") or {},
             }
 
     # 4. Actualizar datos extraídos acumulados en la conversación

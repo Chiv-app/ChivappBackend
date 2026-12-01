@@ -41,6 +41,12 @@ from app.schemas.assistant import (
     WhatsAppEmbeddedSignupRequest,
 )
 from app.services import whatsapp_embedded_signup as embedded_signup
+from app.services.whatsapp_cloud import (
+    dispatch_assistant_whatsapp_reply,
+    send_text_message,
+    send_typing_indicator,
+)
+from app.services.whatsapp_debounce import enqueue_whatsapp_burst
 from app.services.assistant_usage import (
     AssistantQuotaExceeded,
     claim_whatsapp_message,
@@ -681,38 +687,12 @@ def _send_whatsapp_cloud_message(
     to_phone: str,
     text: str,
 ) -> bool:
-    if not phone_number_id or not access_token or not to_phone or not text:
-        return False
-    version = getattr(settings, "META_GRAPH_API_VERSION", "v25.0") or "v25.0"
-    try:
-        with httpx.Client(timeout=15.0) as client:
-            resp = client.post(
-                f"https://graph.facebook.com/{version}/{phone_number_id}/messages",
-                headers={
-                    "Authorization": f"Bearer {access_token}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "messaging_product": "whatsapp",
-                    "recipient_type": "individual",
-                    "to": to_phone,
-                    "type": "text",
-                    "text": {"preview_url": True, "body": text},
-                },
-            )
-            if resp.status_code >= 400:
-                # Meta explica el motivo en el cuerpo (token vencido, destinatario no permitido, ventana de 24 h...).
-                logger.warning(
-                    "WhatsApp Cloud API rechazó el envío (phone_number_id=%s, HTTP %s): %s",
-                    phone_number_id,
-                    resp.status_code,
-                    (resp.text or "")[:300],
-                )
-                return False
-            return True
-    except Exception as exc:
-        logger.warning("Fallo enviando mensaje a WhatsApp Cloud API: %s", exc)
-        return False
+    return send_text_message(
+        phone_number_id=phone_number_id,
+        access_token=access_token,
+        to_phone=to_phone,
+        text=text,
+    )
 
 
 def _handle_account_update(db: Session, value: dict[str, Any], processed_results: list[dict[str, Any]]) -> None:
@@ -738,6 +718,59 @@ def _handle_account_update(db: Session, value: dict[str, Any], processed_results
     if channels:
         db.commit()
     logger.info("WhatsApp: Chivapp fue desvinculado de la cuenta %s (%d canal(es)).", waba_id, len(channels))
+
+
+def _process_debounced_whatsapp_burst(combined_text: str, meta: dict[str, Any]) -> None:
+    """Procesa una ráfaga agrupada de mensajes de WhatsApp en una sesión de BD independiente."""
+    from app.db.session import SessionLocal
+
+    db = SessionLocal()
+    try:
+        user_id = meta.get("user_id")
+        phone_number_id = str(meta.get("phone_number_id") or "")
+        from_phone = str(meta.get("from_phone") or "")
+        client_name = str(meta.get("client_name") or "Cliente WhatsApp")
+        access_token = meta.get("access_token")
+        musician_user = db.get(User, user_id)
+        if not musician_user:
+            return
+        turn_res = process_assistant_turn(
+            db,
+            user=musician_user,
+            channel_type="whatsapp",
+            message_text=combined_text,
+            client_phone=from_phone,
+            client_name=client_name,
+        )
+        reply_text = turn_res.get("reply")
+        conversation_obj = turn_res["conversation"]
+        link_obj = turn_res.get("booking_link")
+        booking_link_url = turn_res.get("booking_link_url")
+        if not booking_link_url and link_obj is not None:
+            frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
+            booking_link_url = f"{frontend_base}/p/{link_obj.token}"
+        sent_ok: bool | None = None
+        if reply_text and access_token:
+            sent_ok = dispatch_assistant_whatsapp_reply(
+                phone_number_id=phone_number_id,
+                access_token=access_token,
+                to_phone=from_phone,
+                reply_text=reply_text,
+                booking_link_url=booking_link_url,
+                whatsapp_actions=turn_res.get("whatsapp_actions"),
+            )
+        logger.info(
+            "WhatsApp ráfaga procesada: phone_number_id=%s estado=%s respuesta=%s enviada=%s",
+            phone_number_id,
+            conversation_obj.status,
+            "sí" if reply_text else "no",
+            sent_ok,
+        )
+    except Exception:
+        logger.exception("Falló el procesamiento agrupado de mensajes de WhatsApp.")
+        db.rollback()
+    finally:
+        db.close()
 
 
 @router.post("/whatsapp/webhook")
@@ -924,6 +957,42 @@ async def receive_meta_whatsapp_webhook(
                 else:
                     continue
 
+                # Marcar como leído (✓✓) y mostrar indicador "escribiendo..." mientras el asistente prepara la respuesta.
+                wa_message_id = str(msg.get("id") or "").strip()
+                if access_token and wa_message_id and channel.is_active:
+                    send_typing_indicator(
+                        phone_number_id=phone_number_id,
+                        access_token=access_token,
+                        message_id=wa_message_id,
+                    )
+
+                debounce_secs = float(getattr(settings, "WHATSAPP_DEBOUNCE_SECONDS", 0.0) or 0.0)
+                if debounce_secs > 0 and not audio_b64 and text_body:
+                    buffered_count = enqueue_whatsapp_burst(
+                        key=(phone_number_id, from_phone),
+                        text=text_body,
+                        meta={
+                            "user_id": musician_user.id,
+                            "phone_number_id": phone_number_id,
+                            "from_phone": from_phone,
+                            "client_name": contacts_map.get(from_phone) or "Cliente WhatsApp",
+                            "access_token": access_token,
+                        },
+                        on_flush=_process_debounced_whatsapp_burst,
+                        debounce_seconds=debounce_secs,
+                        max_wait_seconds=float(
+                            getattr(settings, "WHATSAPP_DEBOUNCE_MAX_WAIT_SECONDS", 10.0) or 10.0
+                        ),
+                    )
+                    processed_results.append(
+                        {
+                            "type": "message_buffered",
+                            "client_phone": from_phone,
+                            "buffered_count": buffered_count,
+                        }
+                    )
+                    continue
+
                 try:
                     turn_res = process_assistant_turn(
                         db,
@@ -953,13 +1022,20 @@ async def receive_meta_whatsapp_webhook(
                     continue
                 reply_text = turn_res.get("reply")
                 conversation_obj = turn_res["conversation"]
+                link_obj = turn_res.get("booking_link")
+                booking_link_url = turn_res.get("booking_link_url")
+                if not booking_link_url and link_obj is not None:
+                    frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
+                    booking_link_url = f"{frontend_base}/p/{link_obj.token}"
                 sent_ok: bool | None = None
                 if reply_text and access_token:
-                    sent_ok = _send_whatsapp_cloud_message(
+                    sent_ok = dispatch_assistant_whatsapp_reply(
                         phone_number_id=phone_number_id,
                         access_token=access_token,
                         to_phone=from_phone,
-                        text=reply_text,
+                        reply_text=reply_text,
+                        booking_link_url=booking_link_url,
+                        whatsapp_actions=turn_res.get("whatsapp_actions"),
                     )
                 # Sin contenido del mensaje ni teléfono del cliente: solo lo necesario para saber qué pasó.
                 logger.info(

@@ -171,6 +171,23 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         ),
         "parameters": {"type": "object", "properties": {}},
     },
+    {
+        "type": "function",
+        "name": "send_portfolio_photos",
+        "description": (
+            "Envía hasta 3 fotos reales de la galería del músico directamente por WhatsApp. Úsala siempre que el cliente "
+            "pida fotos, imágenes o ver cómo lucen en sus presentaciones."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Cantidad de fotos a enviar (1 a 3, por defecto 2).",
+                }
+            },
+        },
+    },
 ]
 
 
@@ -194,6 +211,7 @@ class AgentTurn:
     quote_result: dict[str, Any] | None = None
     handed_off: bool = False
     escalation: str | None = None  # motivo por el que las reglas del músico piden derivar
+    whatsapp_actions: dict[str, Any] = field(default_factory=dict)
 
 
 # --- Herramientas ---
@@ -557,6 +575,60 @@ def tool_check_booking_status(turn: AgentTurn, _args: dict[str, Any]) -> dict[st
     }
 
 
+def _public_media_url(raw_url: str | None) -> str | None:
+    clean = str(raw_url or "").strip()
+    if not clean:
+        return None
+    if clean.startswith(("https://", "http://")):
+        return clean
+    if clean.startswith("/"):
+        base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
+        return f"{base}{clean}"
+    return None
+
+
+def tool_send_portfolio_photos(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        limit = max(1, min(3, int(args.get("limit") or 2)))
+    except (TypeError, ValueError):
+        limit = 2
+
+    candidates: list[str] = []
+    for raw in list(getattr(turn.profile, "gallery_images", None) or []):
+        url = _public_media_url(raw)
+        if url and url not in candidates:
+            candidates.append(url)
+    if not candidates:
+        avatar = _public_media_url(getattr(turn.profile, "profile_image_url", None))
+        if avatar:
+            candidates.append(avatar)
+
+    selected = candidates[:limit]
+    stage_name = getattr(turn.profile, "stage_name", None) or "Nuestra agrupación"
+    frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
+    slug = str(getattr(turn.profile, "slug", None) or "").strip()
+    profile_url = f"{frontend_base}/{slug}" if slug else None
+
+    if not selected:
+        return {
+            "ok": False,
+            "enviadas": 0,
+            "perfil": profile_url,
+            "aviso": "Este perfil aún no tiene fotos cargadas en la galería.",
+        }
+
+    turn.whatsapp_actions["photos"] = [
+        {"url": u, "caption": f"Presentación de {stage_name}" if idx == 0 else None}
+        for idx, u in enumerate(selected)
+    ]
+    return {
+        "ok": True,
+        "enviadas": len(selected),
+        "perfil": profile_url,
+        "aviso": f"Se adjuntaron {len(selected)} foto(s) reales del portafolio para enviar por WhatsApp.",
+    }
+
+
 TOOL_FUNCTIONS = {
     "update_reservation": tool_update_reservation,
     "quote": tool_quote,
@@ -567,6 +639,7 @@ TOOL_FUNCTIONS = {
     "handoff_to_musician": tool_handoff,
     "reset_reservation": tool_reset_reservation,
     "check_booking_status": tool_check_booking_status,
+    "send_portfolio_photos": tool_send_portfolio_photos,
 }
 
 
@@ -615,8 +688,8 @@ def build_system_prompt(turn: AgentTurn) -> str:
         "Reglas:\n"
         "1. Nunca inventes precios, fechas, disponibilidad ni condiciones. Los precios salen solo de `quote`, la agenda "
         "de `check_availability`, y el pago, la cancelación, lo que incluye el show y el repertorio de `search_knowledge`. "
-        "Si pide fotos, videos o ver el trabajo del artista, compártele el enlace del perfil público en Chivapp (si existe) "
-        "y lo que devuelva `search_knowledge`. Si no lo encuentras, llama a `ask_musician` con la duda y dile que el músico se lo confirmará.\n"
+        "Si pide fotos o ver cómo lucen, llama a `send_portfolio_photos` y compártele también el enlace del perfil público en Chivapp (si existe). "
+        "Si no encuentras un dato, llama a `ask_musician` con la duda y dile que el músico se lo confirmará.\n"
         "2. Cuando el cliente dé datos de la reserva, llama a `update_reservation` con lo que dijo en este mensaje. Si "
         "devuelve problemas, acláralos con el cliente antes de seguir. Si indica que quiere cotizar un evento NUEVO o distinto al anterior, llama primero a `reset_reservation`.\n"
         "3. Si faltan datos (fecha, hora, tipo de evento, dirección y distrito), pídelos juntos en un solo mensaje corto.\n"
@@ -815,6 +888,17 @@ def run_agent_turn(
         return None
 
     conversation.extracted_data = turn.state
+    # Si ya tenemos fecha, hora y tipo de evento y solo falta la dirección, activar el botón nativo de ubicación GPS.
+    if (
+        not turn.booking_link_url
+        and not turn.handed_off
+        and turn.state.get("event_date")
+        and turn.state.get("start_time")
+        and turn.state.get("event_type")
+        and not turn.state.get("location_address")
+    ):
+        turn.whatsapp_actions["request_location"] = True
+
     trace = {
         "engine": "agent",
         "tools": turn.tools_used,
@@ -827,6 +911,7 @@ def run_agent_turn(
         "quote": turn.quote_result,
         "booking_link": turn.booking_link,
         "booking_link_url": turn.booking_link_url,
+        "whatsapp_actions": turn.whatsapp_actions,
         "trace": trace,
     }
 
