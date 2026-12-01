@@ -67,6 +67,15 @@ class WhatsAppChannelConnectRequest(BaseModel):
     access_token: Optional[str] = Field(default=None, max_length=2048)
 
 
+class WhatsAppEmbeddedSignupRequest(BaseModel):
+    """Lo que entrega el navegador al terminar el flujo de Meta (Embedded Signup)."""
+
+    code: str = Field(..., min_length=10, max_length=2048)
+    waba_id: str = Field(..., min_length=3, max_length=64, pattern=r"^\d+$")
+    # El flujo de coexistencia solo informa la WABA; el número se busca en Meta si no llega.
+    phone_number_id: Optional[str] = Field(default=None, max_length=64, pattern=r"^\d+$")
+
+
 class WhatsAppChannelSettingsUpdate(BaseModel):
     is_active: Optional[bool] = None
     auto_pause_on_human_reply: Optional[bool] = None
@@ -89,6 +98,9 @@ class WhatsAppChannelOut(BaseModel):
     webhook_url: str
     verify_token: str
     meta_app_id: Optional[str] = None
+    # Si el servidor tiene todo para Embedded Signup, la pantalla muestra el botón "Conectar WhatsApp".
+    embedded_signup_config_id: Optional[str] = None
+    embedded_signup_available: bool = False
     connected_at: Optional[datetime] = None
 
 

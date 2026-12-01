@@ -58,8 +58,10 @@ class Settings(BaseSettings):
     ASSISTANT_AGENT_TIME_BUDGET_SECONDS: int = Field(default=20, ge=5, le=60)
     META_WHATSAPP_APP_ID: str = ""
     META_WHATSAPP_APP_SECRET: str = ""
+    # ID de la configuración de Embedded Signup (Meta Developers > WhatsApp > Configuración de Embedded Signup).
+    META_WHATSAPP_CONFIG_ID: str = ""
     META_WHATSAPP_VERIFY_TOKEN: str = "chivapp-whatsapp-verify"
-    META_GRAPH_API_VERSION: str = "v21.0"
+    META_GRAPH_API_VERSION: str = "v25.0"  # la que muestra el panel de Meta (cURL de API Setup) al 2026-11-30
     # Must match the browser-facing API base (Next.js proxy in local/dev).
     OAUTH_REDIRECT_BASE_URL: str = "http://localhost:3000/api/v1"
     FRONTEND_URL: str = "http://localhost:3000"

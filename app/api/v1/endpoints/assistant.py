@@ -36,7 +36,9 @@ from app.schemas.assistant import (
     WhatsAppChannelConnectRequest,
     WhatsAppChannelOut,
     WhatsAppChannelSettingsUpdate,
+    WhatsAppEmbeddedSignupRequest,
 )
+from app.services import whatsapp_embedded_signup as embedded_signup
 from app.services.assistant_usage import (
     AssistantQuotaExceeded,
     claim_whatsapp_message,
@@ -135,11 +137,7 @@ def _serialize_whatsapp_channel(channel: MusicianWhatsAppChannel) -> WhatsAppCha
         channel.webhook_verify_token
         or getattr(settings, "META_WHATSAPP_VERIFY_TOKEN", "chivapp-whatsapp-verify")
     )
-    meta_app_id = (
-        (getattr(settings, "META_WHATSAPP_APP_ID", None) or "").strip()
-        or (getattr(settings, "FACEBOOK_APP_ID", None) or "").strip()
-        or None
-    )
+    meta_app_id = embedded_signup.meta_app_id() or None
     return WhatsAppChannelOut(
         connected=bool(channel.phone_number_id),
         phone_number_id=channel.phone_number_id,
@@ -154,6 +152,8 @@ def _serialize_whatsapp_channel(channel: MusicianWhatsAppChannel) -> WhatsAppCha
         webhook_url=webhook_url,
         verify_token=verify_token,
         meta_app_id=meta_app_id,
+        embedded_signup_config_id=embedded_signup.embedded_signup_config_id() or None,
+        embedded_signup_available=embedded_signup.is_embedded_signup_configured(),
         connected_at=channel.connected_at,
     )
 
@@ -320,6 +320,75 @@ def connect_whatsapp_channel(
     return _serialize_whatsapp_channel(channel)
 
 
+@router.post("/assistant/whatsapp/embedded-signup", response_model=WhatsAppChannelOut)
+@limiter.limit(settings.RATE_LIMIT_ASSISTANT)
+def connect_whatsapp_embedded_signup(
+    request: Request,
+    payload: WhatsAppEmbeddedSignupRequest,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """Cierra el flujo "Conectar WhatsApp": cambia el código de Meta por el token y deja el número escuchando."""
+    _assert_musician_user(current_user)
+    if not embedded_signup.is_embedded_signup_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="La conexión automática con WhatsApp aún no está habilitada en Chivapp.",
+        )
+
+    try:
+        token = embedded_signup.exchange_code_for_token(payload.code.strip())
+        phone_number_id = payload.phone_number_id
+        display_phone: str | None = None
+        if phone_number_id:
+            info = embedded_signup.get_phone_number_info(phone_number_id, token)
+            display_phone = (info.get("display_phone_number") or "").strip() or None
+        else:
+            numbers = embedded_signup.list_waba_phone_numbers(payload.waba_id, token)
+            if not numbers:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Meta no devolvió ningún número en esa cuenta de WhatsApp Business.",
+                )
+            # El flujo conecta un solo número; si la cuenta tuviera varios se toma el primero.
+            phone_number_id = str(numbers[0]["id"])
+            display_phone = (numbers[0].get("display_phone_number") or "").strip() or None
+
+        existing = (
+            db.query(MusicianWhatsAppChannel)
+            .filter(
+                MusicianWhatsAppChannel.phone_number_id == phone_number_id,
+                MusicianWhatsAppChannel.user_id != current_user.id,
+            )
+            .first()
+        )
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail="Ese número de WhatsApp ya está vinculado a otra cuenta de Chivapp.",
+            )
+
+        embedded_signup.subscribe_app_to_waba(payload.waba_id, token)
+    except embedded_signup.EmbeddedSignupError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    channel = get_or_create_whatsapp_channel(db, current_user)
+    channel.phone_number_id = phone_number_id
+    channel.waba_id = payload.waba_id
+    channel.display_phone_number = display_phone
+    channel.access_token_encrypted = encrypt_whatsapp_token(token)
+    channel.connected_at = datetime.utcnow()
+    channel.is_active = True
+    db.commit()
+    db.refresh(channel)
+
+    # Meta exige pedir la sincronización de contactos e historial en las 24 h siguientes a la conexión.
+    # Se hace con el canal ya guardado: si Meta falla, queda en el log y la conexión no se pierde.
+    for sync_type in embedded_signup.COEXISTENCE_SYNC_TYPES:
+        embedded_signup.request_app_data_sync(phone_number_id, token, sync_type)
+    return _serialize_whatsapp_channel(channel)
+
+
 @router.delete("/assistant/whatsapp", response_model=WhatsAppChannelOut)
 def disconnect_whatsapp_channel(
     db: Session = Depends(deps.get_db),
@@ -327,6 +396,10 @@ def disconnect_whatsapp_channel(
 ):
     _assert_musician_user(current_user)
     channel = get_or_create_whatsapp_channel(db, current_user)
+    # Se deja de recibir los webhooks de esa cuenta; si Meta no responde, igual se desvincula en Chivapp.
+    old_token = decrypt_whatsapp_token(channel.access_token_encrypted)
+    if channel.waba_id and old_token and embedded_signup.is_embedded_signup_configured():
+        embedded_signup.unsubscribe_app_from_waba(channel.waba_id, old_token)
     channel.phone_number_id = None
     channel.waba_id = None
     channel.display_phone_number = None
@@ -489,7 +562,7 @@ def _download_whatsapp_audio_base64(
 ) -> tuple[str | None, str]:
     if not media_id or not access_token:
         return None, "audio/ogg"
-    version = getattr(settings, "META_GRAPH_API_VERSION", "v21.0") or "v21.0"
+    version = getattr(settings, "META_GRAPH_API_VERSION", "v25.0") or "v25.0"
     headers = {"Authorization": f"Bearer {access_token}"}
     try:
         with httpx.Client(timeout=15.0) as client:
@@ -522,7 +595,7 @@ def _send_whatsapp_cloud_message(
 ) -> bool:
     if not phone_number_id or not access_token or not to_phone or not text:
         return False
-    version = getattr(settings, "META_GRAPH_API_VERSION", "v21.0") or "v21.0"
+    version = getattr(settings, "META_GRAPH_API_VERSION", "v25.0") or "v25.0"
     try:
         with httpx.Client(timeout=15.0) as client:
             resp = client.post(
@@ -552,6 +625,31 @@ def _send_whatsapp_cloud_message(
     except Exception as exc:
         logger.warning("Fallo enviando mensaje a WhatsApp Cloud API: %s", exc)
         return False
+
+
+def _handle_account_update(db: Session, value: dict[str, Any], processed_results: list[dict[str, Any]]) -> None:
+    """Si Meta avisa que Chivapp ya no es partner de la cuenta (el músico se desconectó desde su app de WhatsApp
+    Business), se desvincula el canal para que la pantalla no muestre "conectado" y el asistente no intente responder."""
+    event = str(value.get("event") or "").strip().upper()
+    waba_id = str(((value.get("waba_info") or {}).get("waba_id")) or value.get("waba_id") or "").strip()
+    if event != "PARTNER_REMOVED":
+        # Otros eventos (inactividad, cambios de revisión...) no se tratan aún: queda constancia para revisarlos.
+        logger.info("account_update de WhatsApp sin tratamiento: evento=%s waba_id=%s", event or "?", waba_id or "?")
+        return
+    if not waba_id:
+        logger.warning("account_update PARTNER_REMOVED sin waba_id: no se pudo desvincular ningún canal.")
+        return
+    channels = db.query(MusicianWhatsAppChannel).filter(MusicianWhatsAppChannel.waba_id == waba_id).all()
+    for channel in channels:
+        channel.phone_number_id = None
+        channel.waba_id = None
+        channel.display_phone_number = None
+        channel.access_token_encrypted = None
+        channel.connected_at = None
+        processed_results.append({"type": "partner_removed", "user_id": str(channel.user_id)})
+    if channels:
+        db.commit()
+    logger.info("WhatsApp: Chivapp fue desvinculado de la cuenta %s (%d canal(es)).", waba_id, len(channels))
 
 
 @router.post("/whatsapp/webhook")
@@ -587,6 +685,10 @@ async def receive_meta_whatsapp_webhook(
     for entry in payload.get("entry") or []:
         for change in entry.get("changes") or []:
             value = change.get("value") or {}
+            if change.get("field") == "account_update":
+                # Cambios de la cuenta (p. ej. el músico desconecta Chivapp desde su app): no traen mensajes.
+                _handle_account_update(db, value, processed_results)
+                continue
             metadata = value.get("metadata") or {}
             phone_number_id = str(metadata.get("phone_number_id") or "").strip()
             if not phone_number_id:
