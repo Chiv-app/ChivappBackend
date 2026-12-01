@@ -153,6 +153,24 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             "required": ["reason"],
         },
     },
+    {
+        "type": "function",
+        "name": "reset_reservation",
+        "description": (
+            "Limpia los datos de la reserva anterior y desvincula el enlace previo cuando el mismo cliente indica que "
+            "quiere cotizar un evento NUEVO o distinto (no modificar el anterior)."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "check_booking_status",
+        "description": (
+            "Consulta el estado real del enlace de reserva o del pago del cliente (si ya pagó, si está activo o si venció). "
+            "Úsala cuando el cliente pregunte si ya se confirmó su pago o el estado de su reserva."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
 ]
 
 
@@ -365,6 +383,21 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _compute_end_time(state: dict[str, Any], start: time | None) -> time | None:
+    explicit_end = _parse_time(state.get("end_time"))
+    if explicit_end is not None:
+        return explicit_end
+    if start is None:
+        return None
+    try:
+        hours = float(state.get("duration_hours") or 1.0)
+    except (TypeError, ValueError):
+        hours = 1.0
+    hours = max(0.5, min(12.0, hours))
+    dt_end = datetime.combine(date(2000, 1, 1), start) + timedelta(minutes=int(round(hours * 60)))
+    return dt_end.time()
+
+
 def tool_check_availability(turn: AgentTurn, _args: dict[str, Any]) -> dict[str, Any]:
     from app.services.musician_assistant import check_profile_availability_summary
 
@@ -372,7 +405,7 @@ def tool_check_availability(turn: AgentTurn, _args: dict[str, Any]) -> dict[str,
     start = _parse_time(turn.state.get("start_time"))
     if not ev_date or not start:
         return {"error": "Faltan la fecha y la hora para revisar la agenda.", "missing": _missing(turn)}
-    end = _parse_time(turn.state.get("end_time"))
+    end = _compute_end_time(turn.state, start)
     ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, end)
     turn.state["availability_ok"] = bool(ok)
     return {"disponible": bool(ok), "detalle": reason}
@@ -404,7 +437,8 @@ def tool_create_booking_link(turn: AgentTurn, _args: dict[str, Any]) -> dict[str
             return {"error": "El evento está fuera de cobertura: usa handoff_to_musician."}
     ev_date = _parse_date(turn.state.get("event_date"))
     start = _parse_time(turn.state.get("start_time"))
-    ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, _parse_time(turn.state.get("end_time")))
+    end = _compute_end_time(turn.state, start)
+    ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, end)
     turn.state["availability_ok"] = bool(ok)
     if not ok:
         return {"error": f"El músico no está libre en ese horario: {reason}"}
@@ -457,6 +491,72 @@ def tool_handoff(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "aviso": "Ya se le avisó al músico; dile al cliente que le responderá por aquí."}
 
 
+def tool_reset_reservation(turn: AgentTurn, _args: dict[str, Any]) -> dict[str, Any]:
+    for key in (
+        "event_date",
+        "start_time",
+        "end_time",
+        "duration_hours",
+        "event_type",
+        "location_address",
+        "location_city",
+        "members_count",
+        "guests_count",
+        "availability_ok",
+        "calculated_price",
+        "quote_summary",
+        "requested_discount",
+        "date_conflict",
+    ):
+        turn.state.pop(key, None)
+    turn.conversation.last_booking_link_id = None
+    turn.booking_link = None
+    turn.booking_link_url = None
+    turn.quote_result = None
+    return {
+        "ok": True,
+        "aviso": "Reserva anterior limpiada. Pide al cliente la fecha, hora, tipo de evento y dirección del nuevo show.",
+    }
+
+
+def tool_check_booking_status(turn: AgentTurn, _args: dict[str, Any]) -> dict[str, Any]:
+    from app.models.booking import Booking
+    from app.models.booking_link import BookingLinkStatus
+
+    link_id = getattr(turn.conversation, "last_booking_link_id", None)
+    if not link_id:
+        return {"tiene_enlace": False, "estado": "sin_enlace", "detalle": "Aún no se generó un enlace de reserva en este chat."}
+    link = turn.db.get(BookingLink, link_id)
+    if link is None:
+        return {"tiene_enlace": False, "estado": "sin_enlace", "detalle": "No se encontró el enlace anterior."}
+    frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
+    url = f"{frontend_base}/p/{link.token}"
+    if link.status == BookingLinkStatus.completed and link.booking_id:
+        booking = turn.db.get(Booking, link.booking_id)
+        booking_status = booking.status.value if booking and hasattr(booking.status, "value") else str(getattr(booking, "status", "confirmada"))
+        return {
+            "tiene_enlace": True,
+            "estado": "pagado_y_confirmado",
+            "estado_reserva": booking_status,
+            "fecha": link.event_date.isoformat() if link.event_date else None,
+            "detalle": "El cliente ya completó el pago y la reserva quedó registrada en Chivapp.",
+        }
+    now = datetime.utcnow()
+    is_expired = link.status == BookingLinkStatus.expired or (link.expires_at is not None and link.expires_at < now)
+    if is_expired:
+        return {
+            "tiene_enlace": True,
+            "estado": "expirado",
+            "detalle": "El enlace anterior venció; podemos generar uno nuevo si confirmas fecha y horario.",
+        }
+    return {
+        "tiene_enlace": True,
+        "estado": "pendiente_de_pago",
+        "enlace": url,
+        "detalle": "El enlace sigue activo y pendiente de firma/pago para asegurar la fecha.",
+    }
+
+
 TOOL_FUNCTIONS = {
     "update_reservation": tool_update_reservation,
     "quote": tool_quote,
@@ -465,6 +565,8 @@ TOOL_FUNCTIONS = {
     "ask_musician": tool_ask_musician,
     "create_booking_link": tool_create_booking_link,
     "handoff_to_musician": tool_handoff,
+    "reset_reservation": tool_reset_reservation,
+    "check_booking_status": tool_check_booking_status,
 }
 
 
@@ -496,27 +598,36 @@ def build_system_prompt(turn: AgentTurn) -> str:
         if isinstance(p, dict) and p.get("name")
     )
     state = {k: v for k, v in turn.state.items() if v not in (None, "") and k not in {"quote_summary"}}
+    frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
+    profile_slug = str(getattr(profile, "slug", None) or "").strip()
+    profile_url_line = (
+        f"Perfil público con fotos, videos y reseñas verificadas: {frontend_base}/{profile_slug}\n"
+        if profile_slug
+        else ""
+    )
     return (
         f"Eres el asistente de reservas de «{profile.stage_name or 'nuestra agrupación'}» en Chivapp. Atiendes por "
         "WhatsApp a una persona que quiere contratar al músico.\n"
         f"Hoy es {_human_date(today.isoformat())} ({today.isoformat()}, {_WEEKDAY_NAMES[today.weekday()]}). "
         f"Ciudad base: {profile.location_city or 'Perú'}.\n"
+        f"{profile_url_line}"
         f"Paquetes del músico (los montos solo salen de `quote`): {packages or 'según cotización'}.\n\n"
         "Reglas:\n"
         "1. Nunca inventes precios, fechas, disponibilidad ni condiciones. Los precios salen solo de `quote`, la agenda "
         "de `check_availability`, y el pago, la cancelación, lo que incluye el show y el repertorio de `search_knowledge`. "
-        "Si no lo encuentras, llama a `ask_musician` con la duda y dile que el músico se lo confirmará.\n"
+        "Si pide fotos, videos o ver el trabajo del artista, compártele el enlace del perfil público en Chivapp (si existe) "
+        "y lo que devuelva `search_knowledge`. Si no lo encuentras, llama a `ask_musician` con la duda y dile que el músico se lo confirmará.\n"
         "2. Cuando el cliente dé datos de la reserva, llama a `update_reservation` con lo que dijo en este mensaje. Si "
-        "devuelve problemas, acláralos con el cliente antes de seguir.\n"
+        "devuelve problemas, acláralos con el cliente antes de seguir. Si indica que quiere cotizar un evento NUEVO o distinto al anterior, llama primero a `reset_reservation`.\n"
         "3. Si faltan datos (fecha, hora, tipo de evento, dirección y distrito), pídelos juntos en un solo mensaje corto.\n"
         "4. Con todos los datos, llama en la misma vuelta a `check_availability`, `quote` y `create_booking_link` "
         "(esta última revisa la agenda por su cuenta y falla si el músico no está libre). Copia el enlace tal cual en "
         "tu respuesta. Llama a varias herramientas a la vez cuando no dependan entre sí.\n"
-        "5. Si pide algo más económico usa `quote` con wants_cheaper; si pide descuento, con wants_discount.\n"
+        "5. Si pide algo más económico usa `quote` con wants_cheaper; si pide descuento, con wants_discount. Si pregunta si ya pagó o cómo va su reserva, llama a `check_booking_status`.\n"
         "6. Si el evento es fuera de cobertura, si una herramienta te indica que lo atiende el músico, o si pide hablar "
         "con una persona, usa `handoff_to_musician`.\n"
         "7. Responde en español, cálido y breve (máximo 4 líneas). No saludes otra vez si la conversación ya empezó. "
-        "Usa un solo asterisco para negritas.\n\n"
+        "Usa un solo asterisco para negritas. Nunca incluyas tu razonamiento interno ni notas para ti mismo en la respuesta.\n\n"
         f"Instrucciones del músico: {config.custom_instructions or 'Sé amable, claro y conciso.'}\n"
         f"Estilo: {tone_prompt(config)}\n"
         f"Estado actual de la reserva: {json.dumps(state, ensure_ascii=False, default=str)}"
@@ -582,6 +693,10 @@ def _final_text(response: dict[str, Any]) -> str:
     for step in response.get("steps") or []:
         if step.get("type") == "model_output":
             for item in step.get("content") or []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("thought") or item.get("type") == "thought":
+                    continue
                 if item.get("type") == "text" and item.get("text"):
                     parts.append(item["text"])
     return "\n".join(parts).strip()
@@ -675,10 +790,13 @@ def run_agent_turn(
         )
 
     allowed_urls = []
+    frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
+    profile_slug = str(getattr(profile, "slug", None) or "").strip()
+    if profile_slug:
+        allowed_urls.append(f"{frontend_base}/{profile_slug}")
     if conversation.last_booking_link_id:
         existing = db.get(BookingLink, conversation.last_booking_link_id)
         if existing is not None:
-            frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
             allowed_urls.append(f"{frontend_base}/p/{existing.token}")
     if turn.booking_link_url:
         allowed_urls.append(turn.booking_link_url)

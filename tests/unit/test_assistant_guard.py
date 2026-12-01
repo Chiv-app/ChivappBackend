@@ -57,3 +57,64 @@ def test_a_weekday_date_quoted_by_a_tool_can_be_repeated_when_clarifying():
     inventing = guard.check_reply("Te esperamos el sábado 20 de noviembre.", tool_results=[], today=TODAY)
 
     assert quoting == [] and inventing != []
+
+
+def test_reasoning_leak_is_rejected():
+    leaked = (
+        "Hoy es lunes 30 de noviembre de 2026.\n"
+        "El cliente dice: \"que te parece este fin de semana\".\n"
+        "Debo preguntarle qué día prefiere.\n"
+        "¡Me parece genial! ¿Sería para este sábado 5 o domingo 6?"
+    )
+    problems = guard.check_reply(leaked, tool_results=[], today=date(2026, 11, 30))
+
+    assert any("pensamiento interno" in p for p in problems)
+
+
+def test_final_text_filters_thought_blocks():
+    from app.services.assistant_agent import _final_text
+
+    resp = {
+        "steps": [
+            {
+                "type": "model_output",
+                "content": [
+                    {"type": "thought", "text": "Razonamiento interno que no debe salir"},
+                    {"type": "text", "thought": True, "text": "Otro pensamiento interno"},
+                    {"type": "text", "text": "¡Hola! ¿Para qué fecha deseas reservar?"},
+                ],
+            }
+        ]
+    }
+    assert _final_text(resp) == "¡Hola! ¿Para qué fecha deseas reservar?"
+
+
+def test_compute_end_time_uses_duration_hours():
+    from datetime import time
+    from app.services.assistant_agent import _compute_end_time
+
+    assert _compute_end_time({"duration_hours": 3}, time(19, 0)) == time(22, 0)
+    assert _compute_end_time({"duration_hours": 1.5}, time(20, 0)) == time(21, 30)
+    assert _compute_end_time({}, time(19, 0)) == time(20, 0)
+
+
+def test_profile_chunks_include_public_profile_slug_and_yape_policy():
+    from types import SimpleNamespace
+    from app.services.assistant_knowledge import policy_chunk, profile_chunks
+
+    profile = SimpleNamespace(
+        slug="mariachi-america-ayacucho",
+        stage_name="Mariachi América Ayacucho",
+        bio="Show en vivo",
+        genres=["Mariachi"],
+        repertoire=[],
+        details={},
+        profile_type="group",
+        group_size="4-5",
+        location_city="Ayacucho",
+    )
+    config = SimpleNamespace(packages=[], custom_instructions=None)
+
+    chunks = profile_chunks(profile, config)
+    assert any("mariachi-america-ayacucho" in c.content for c in chunks)
+    assert "Yape" in policy_chunk().content

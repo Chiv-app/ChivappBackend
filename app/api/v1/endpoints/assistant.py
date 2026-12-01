@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import uuid
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -29,6 +30,7 @@ from app.schemas.assistant import (
     AssistantChatTurnRequest,
     AssistantConversationOut,
     AssistantConversationStatusUpdate,
+    AssistantManualReplyRequest,
     AssistantMessageItem,
     AssistantUsageOut,
     MusicianAssistantConfigOut,
@@ -524,6 +526,92 @@ def update_assistant_conversation_status(
     )
 
 
+@router.post("/assistant/conversations/{conversation_id}/reply", response_model=AssistantConversationOut)
+def send_manual_musician_reply(
+    conversation_id: UUID,
+    payload: AssistantManualReplyRequest,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """Permite al músico responder directamente desde Chivapp; si es WhatsApp, lo envía por Cloud API y pausa la IA."""
+    _assert_musician_user(current_user)
+    conv = (
+        db.query(AssistantConversation)
+        .options(
+            joinedload(AssistantConversation.profile),
+            joinedload(AssistantConversation.last_booking_link),
+        )
+        .filter(
+            AssistantConversation.id == conversation_id,
+            AssistantConversation.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversación no encontrada.")
+
+    text_body = payload.message.strip()
+    if not text_body:
+        raise HTTPException(status_code=400, detail="Escribe un mensaje antes de enviar.")
+
+    if conv.channel == "whatsapp":
+        if not conv.client_phone:
+            raise HTTPException(status_code=400, detail="Esta conversación no tiene un número de WhatsApp asociado.")
+        wa_channel = get_or_create_whatsapp_channel(db, current_user)
+        access_token = decrypt_whatsapp_token(wa_channel.access_token_encrypted)
+        if not wa_channel.phone_number_id or not access_token:
+            raise HTTPException(
+                status_code=400,
+                detail="Conecta tu canal de WhatsApp Business antes de enviar mensajes desde Chivapp.",
+            )
+        sent = _send_whatsapp_cloud_message(
+            phone_number_id=wa_channel.phone_number_id,
+            access_token=access_token,
+            to_phone=conv.client_phone,
+            text=text_body,
+        )
+        if not sent:
+            raise HTTPException(
+                status_code=502,
+                detail="Meta WhatsApp no aceptó el envío (puede haber vencido la ventana de 24 h o el token).",
+            )
+
+    msgs = list(conv.messages or [])
+    msgs.append(
+        {
+            "id": uuid.uuid4().hex[:12],
+            "sender": "musician",
+            "text": text_body,
+            "media_type": "text",
+            "created_at": datetime.utcnow().isoformat(),
+            "booking_link_token": None,
+        }
+    )
+    conv.messages = msgs
+    conv.status = "paused_by_musician"
+    conv.escalation_reason = None
+    conv.last_message_at = datetime.utcnow()
+    db.commit()
+    db.refresh(conv)
+    return AssistantConversationOut(
+        id=conv.id,
+        profile_id=conv.profile_id,
+        profile_name=conv.profile.stage_name if conv.profile else None,
+        channel=conv.channel,
+        client_phone=conv.client_phone,
+        client_name=conv.client_name,
+        status=conv.status,
+        escalation_reason=conv.escalation_reason,
+        extracted_data=dict(conv.extracted_data or {}),
+        messages=list(conv.messages or []),
+        last_booking_link_token=(
+            conv.last_booking_link.token if conv.last_booking_link else None
+        ),
+        last_message_at=conv.last_message_at,
+        created_at=conv.created_at,
+    )
+
+
 # --- Meta WhatsApp Cloud API Official Webhook ---
 
 
@@ -779,6 +867,41 @@ async def receive_meta_whatsapp_webhook(
 
                 if msg_type == "text":
                     text_body = ((msg.get("text") or {}).get("body") or "").strip()
+                elif msg_type == "location":
+                    loc = msg.get("location") or {}
+                    loc_parts = [
+                        str(loc.get("name") or "").strip(),
+                        str(loc.get("address") or "").strip(),
+                    ]
+                    loc_label = ", ".join(p for p in loc_parts if p)
+                    lat = loc.get("latitude")
+                    lng = loc.get("longitude")
+                    coords = f" (https://maps.google.com/?q={lat},{lng})" if lat is not None and lng is not None else ""
+                    text_body = f"La ubicación del evento es: {loc_label or 'ubicación compartida por GPS'}{coords}"
+                elif msg_type == "image":
+                    caption = ((msg.get("image") or {}).get("caption") or "").strip()
+                    if caption:
+                        text_body = caption
+                    else:
+                        if access_token:
+                            _send_whatsapp_cloud_message(
+                                phone_number_id=phone_number_id,
+                                access_token=access_token,
+                                to_phone=from_phone,
+                                text="Por ahora solo puedo leer mensajes de texto. ¿Me cuentas por escrito en qué te ayudo o los datos de tu evento?",
+                            )
+                        processed_results.append({"type": "image_without_caption", "client_phone": from_phone})
+                        continue
+                elif msg_type == "interactive":
+                    interactive = msg.get("interactive") or {}
+                    btn_reply = interactive.get("button_reply") or interactive.get("list_reply") or {}
+                    text_body = (btn_reply.get("title") or "").strip() or None
+                    if not text_body:
+                        continue
+                elif msg_type == "button":
+                    text_body = ((msg.get("button") or {}).get("text") or "").strip() or None
+                    if not text_body:
+                        continue
                 elif msg_type in ("audio", "voice"):
                     audio_obj = msg.get(msg_type) or {}
                     text_body = (audio_obj.get("transcript") or "").strip() or None
@@ -789,7 +912,15 @@ async def receive_meta_whatsapp_webhook(
                             access_token,
                         )
                     if not text_body and not audio_b64:
-                        text_body = "Audio de consulta de evento"
+                        if access_token:
+                            _send_whatsapp_cloud_message(
+                                phone_number_id=phone_number_id,
+                                access_token=access_token,
+                                to_phone=from_phone,
+                                text=AUDIO_UNAVAILABLE_REPLY,
+                            )
+                        processed_results.append({"type": "audio_unavailable", "client_phone": from_phone})
+                        continue
                 else:
                     continue
 

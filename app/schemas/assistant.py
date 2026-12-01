@@ -183,6 +183,10 @@ class AssistantConversationStatusUpdate(BaseModel):
     status: Literal["bot_active", "paused_by_musician", "ignored_personal"]
 
 
+class AssistantManualReplyRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+
+
 # --- Entrenamiento: conocimiento, dudas pendientes, versiones, preparación y vista previa ---
 
 

@@ -118,12 +118,14 @@ def policy_chunk() -> Chunk:
     partial = int(settings.CANCEL_PARTIAL_REFUND_MIN_DAYS)
     pct = int(settings.CANCEL_PARTIAL_REFUND_PERCENT)
     content = (
-        "Política de cancelación de Chivapp. Si el cliente cancela con "
+        "Política de cancelación y pagos de Chivapp. Si el cliente cancela con "
         f"{full} días calendario o más de anticipación, se le reembolsa el 100 % de la tarifa del artista; "
         f"entre {partial} y {max(partial, full - 1)} días, el {pct} %; con menos de {partial} días no hay reembolso. "
         "La comisión de servicio y el costo de la pasarela de pagos no se reembolsan. "
         "Si el artista no puede asistir, se devuelve el 100 % de lo pagado. "
-        "Los reembolsos los revisa y aprueba Chivapp. El pago es único, por el enlace de Chivapp (Mercado Pago)."
+        "Los reembolsos los revisa y aprueba Chivapp. El pago es único y protegido mediante el enlace de Chivapp "
+        "(Mercado Pago, que acepta Yape, tarjetas de débito/crédito y transferencia). "
+        "El enlace muestra la tarifa del artista más la comisión de servicio y protección de pagos de Chivapp."
     )
     return Chunk("policy", "cancelacion", content)
 
@@ -132,6 +134,20 @@ def profile_chunks(profile: Any, config: Any) -> list[Chunk]:
     from app.services.musician_assistant import _show_facts  # import tardío: evita un ciclo
 
     chunks: list[Chunk] = []
+    slug = str(getattr(profile, "slug", None) or "").strip()
+    if slug:
+        frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
+        profile_url = f"{frontend_base}/{slug}"
+        chunks.append(
+            Chunk(
+                "profile",
+                "Perfil público y fotos",
+                (
+                    f"Perfil público en Chivapp con fotos, galería de presentaciones, videos y reseñas verificadas: "
+                    f"{profile_url}"
+                ),
+            )
+        )
     for fact in _show_facts(profile, config, {}):
         label = fact.split(":")[0][:60]
         chunks.append(Chunk("profile", label, fact[:MAX_CHUNK_CHARS]))

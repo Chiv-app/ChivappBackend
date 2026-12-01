@@ -331,18 +331,50 @@ def calculate_smart_quote(
     allowed_places = {p for p in [base_city, *other_cities, *known_zones] if p}
 
     distant_cities = {
+        "lima",
         "trujillo",
         "arequipa",
+        "cusco",
+        "cuzco",
         "piura",
         "chiclayo",
         "iquitos",
         "tacna",
         "puno",
+        "juliaca",
         "tumbes",
         "tarapoto",
         "pucallpa",
         "cajamarca",
         "chimbote",
+        "ayacucho",
+        "huamanga",
+        "huancayo",
+        "ica",
+        "huaraz",
+        "moquegua",
+        "ilo",
+        "abancay",
+        "huanuco",
+        "huánuco",
+        "huancavelica",
+        "cerro de pasco",
+        "puerto maldonado",
+        "chachapoyas",
+        "moyobamba",
+        "jaen",
+        "jaén",
+        "sullana",
+        "talara",
+        "chincha",
+        "pisco",
+        "nazca",
+        "tingo maria",
+        "tingo maría",
+        "huacho",
+        "barranca",
+        "cañete",
+        "canete",
     }
     if location_haystack and matched_zone_label is None:
         for dc in distant_cities:
@@ -1754,6 +1786,50 @@ def _whatsapp_audio_will_be_ignored(db: Session, user: User, client_phone: str |
     return ignore
 
 
+def _purge_stale_reservation_state(db: Session, conversation: AssistantConversation) -> None:
+    """Limpia fecha, precio, descuento y enlace vencido cuando el cliente regresa días después."""
+    state = dict(conversation.extracted_data or {})
+    today = get_lima_now().date()
+    is_stale = False
+
+    raw_date = state.get("event_date")
+    if raw_date:
+        try:
+            if date.fromisoformat(str(raw_date)) < today:
+                is_stale = True
+        except ValueError:
+            is_stale = True
+
+    if conversation.last_booking_link_id:
+        link = db.get(BookingLink, conversation.last_booking_link_id)
+        if link is None:
+            conversation.last_booking_link_id = None
+        elif link.status == BookingLinkStatus.expired or (
+            link.status == BookingLinkStatus.active
+            and link.expires_at is not None
+            and link.expires_at < datetime.utcnow()
+        ):
+            conversation.last_booking_link_id = None
+            is_stale = True
+
+    if is_stale:
+        for key in (
+            "event_date",
+            "start_time",
+            "end_time",
+            "duration_hours",
+            "availability_ok",
+            "calculated_price",
+            "quote_summary",
+            "requested_discount",
+            "date_conflict",
+        ):
+            state.pop(key, None)
+        conversation.extracted_data = state
+        if conversation.status == "link_sent":
+            conversation.status = "bot_active"
+
+
 def process_assistant_turn(
     db: Session,
     *,
@@ -1845,6 +1921,7 @@ def process_assistant_turn(
         db.flush()
     else:
         conversation.profile_id = profile.id
+        _purge_stale_reservation_state(db, conversation)
 
     # Registrar el mensaje entrante del cliente
     now_iso = datetime.utcnow().isoformat()

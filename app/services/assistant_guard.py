@@ -119,6 +119,26 @@ def weekday_date_problems(text: str, today: date, allowed_text: str = "") -> lis
     return problems
 
 
+_REASONING_LEAK = re.compile(
+    r"(?:"
+    r"el cliente dice\s*:|"
+    r"debo preguntarle|"
+    r"vamos a mantenerlo\s+(?:breve|corto|c[aá]lido)|"
+    r"no inventar precios|"
+    r"hoy es\s+(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)\s+\d{1,2}\s+de\s+[a-z]+\s+de\s+20\d{2}\.\s*\n"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def reasoning_leak_problems(text: str) -> list[str]:
+    """Detecta fugas de pensamiento interno (chain-of-thought) que no deben llegar al cliente."""
+    match = _REASONING_LEAK.search(text or "")
+    if match:
+        return [f"fuga de pensamiento interno detectada: «{match.group(0).strip()}»"]
+    return []
+
+
 def check_reply(
     reply: str,
     *,
@@ -136,6 +156,7 @@ def check_reply(
         allowed_link_set |= {u.rstrip("/") for u in urls_from(result)}
 
     problems: list[str] = []
+    problems.extend(reasoning_leak_problems(reply))
     for amount in amounts_in(reply):
         if amount not in allowed_numbers:
             problems.append(f"monto no respaldado por el sistema: S/ {amount:.2f}")
