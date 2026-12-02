@@ -140,7 +140,22 @@ def sent_messages(monkeypatch):
         sent.append(kwargs)
         return True
 
+    def fake_dispatch(**kwargs) -> bool:
+        sent.append(
+            {
+                "phone_number_id": kwargs.get("phone_number_id"),
+                "access_token": kwargs.get("access_token"),
+                "to_phone": kwargs.get("to_phone"),
+                "text": kwargs.get("reply_text"),
+                "booking_link_url": kwargs.get("booking_link_url"),
+                "whatsapp_actions": kwargs.get("whatsapp_actions"),
+            }
+        )
+        return True
+
     monkeypatch.setattr(assistant_endpoints, "_send_whatsapp_cloud_message", fake_send)
+    monkeypatch.setattr(assistant_endpoints, "dispatch_assistant_whatsapp_reply", fake_dispatch)
+    monkeypatch.setattr(assistant_endpoints, "send_typing_indicator", lambda **kwargs: True)
     return sent
 
 
@@ -213,12 +228,15 @@ def test_webhook_with_valid_signature_replies_once_and_ignores_resent_message(
 
 
 def test_assistant_never_sends_templates_or_writes_first():
-    """El envío solo sabe mandar texto libre; no existe ruta de plantillas ni de inicio de conversación."""
+    """El envío solo opera dentro de la ventana de 24 h; no existe ruta de plantillas ni de inicio de conversación."""
     import inspect
+    from app.services import whatsapp_cloud
 
-    source = inspect.getsource(assistant_endpoints._send_whatsapp_cloud_message)
-    assert '"type": "text"' in source
-    assert "template" not in source.lower()
+    text_source = inspect.getsource(whatsapp_cloud.send_text_message)
+    dispatch_source = inspect.getsource(whatsapp_cloud.dispatch_assistant_whatsapp_reply)
+    assert '"type": "text"' in text_source
+    assert "template" not in text_source.lower()
+    assert "template" not in dispatch_source.lower()
 
 
 # --- Topes de uso ---
