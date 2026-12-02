@@ -30,10 +30,28 @@ def _provider_or_400(provider: str) -> OAuthProvider:
         raise HTTPException(400, "Proveedor OAuth no soportado") from exc
 
 
+def _facebook_app_id() -> str:
+    return (
+        (settings.FACEBOOK_APP_ID or "").strip()
+        or (settings.META_WHATSAPP_APP_ID or "").strip()
+    )
+
+
+def _facebook_app_secret() -> str:
+    return (
+        (settings.FACEBOOK_APP_SECRET or "").strip()
+        or (settings.META_WHATSAPP_APP_SECRET or "").strip()
+    )
+
+
+def _facebook_graph_version() -> str:
+    return (settings.META_WHATSAPP_API_VERSION or "v21.0").strip()
+
+
 def oauth_configured(provider: OAuthProvider) -> bool:
     if provider == OAuthProvider.google:
         return bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET)
-    return bool(settings.FACEBOOK_APP_ID and settings.FACEBOOK_APP_SECRET)
+    return bool(_facebook_app_id() and _facebook_app_secret())
 
 
 def redirect_uri(provider: OAuthProvider) -> str:
@@ -62,14 +80,15 @@ def build_authorize_url(provider: str, *, intent: str, state: str) -> str:
         }
         return f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}"
 
+    version = _facebook_graph_version()
     params = {
-        "client_id": settings.FACEBOOK_APP_ID,
+        "client_id": _facebook_app_id(),
         "redirect_uri": redirect_uri(p),
         "state": state,
         "scope": "email,public_profile",
         "response_type": "code",
     }
-    return f"https://www.facebook.com/v19.0/dialog/oauth?{urlencode(params)}"
+    return f"https://www.facebook.com/{version}/dialog/oauth?{urlencode(params)}"
 
 
 async def exchange_code_for_profile(provider: str, code: str) -> OAuthProfile:
@@ -122,12 +141,13 @@ async def _google_profile(code: str) -> OAuthProfile:
 
 
 async def _facebook_profile(code: str) -> OAuthProfile:
+    version = _facebook_graph_version()
     async with httpx.AsyncClient(timeout=20) as client:
         token_res = await client.get(
-            "https://graph.facebook.com/v19.0/oauth/access_token",
+            f"https://graph.facebook.com/{version}/oauth/access_token",
             params={
-                "client_id": settings.FACEBOOK_APP_ID,
-                "client_secret": settings.FACEBOOK_APP_SECRET,
+                "client_id": _facebook_app_id(),
+                "client_secret": _facebook_app_secret(),
                 "redirect_uri": redirect_uri(OAuthProvider.facebook),
                 "code": code,
             },
@@ -139,7 +159,7 @@ async def _facebook_profile(code: str) -> OAuthProfile:
             raise HTTPException(400, "Facebook no devolvió access_token")
 
         user_res = await client.get(
-            "https://graph.facebook.com/me",
+            f"https://graph.facebook.com/{version}/me",
             params={
                 "fields": "id,name,email,picture.type(large)",
                 "access_token": access_token,
@@ -165,6 +185,7 @@ async def _facebook_profile(code: str) -> OAuthProfile:
         email=email.lower().strip() if email else None,
         fullname=name,
         picture_url=picture,
+        email_verified=bool(email),
     )
 
 
