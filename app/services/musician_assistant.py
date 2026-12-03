@@ -266,7 +266,7 @@ def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
 
 
 def geocode_address_google(query: str) -> tuple[float, float] | None:
-    """Geocodifica una dirección en texto usando Google Maps Geocoding API (requiere GOOGLE_MAPS_API_KEY)."""
+    """Geocodifica una dirección o nombre de local usando Google Geocoding API y respaldo Places API (New)."""
     api_key = (getattr(settings, "GOOGLE_MAPS_API_KEY", None) or "").strip()
     clean = (query or "").strip()
     if not api_key or len(clean) < 4:
@@ -277,18 +277,77 @@ def geocode_address_google(query: str) -> tuple[float, float] | None:
                 "https://maps.googleapis.com/maps/api/geocode/json",
                 params={"address": clean, "region": "pe", "language": "es", "key": api_key},
             )
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        results = data.get("results") or []
-        if not results:
-            return None
-        loc = (results[0].get("geometry") or {}).get("location") or {}
-        lat, lng = loc.get("lat"), loc.get("lng")
-        if isinstance(lat, (int, float)) and isinstance(lng, (int, float)):
-            return float(lat), float(lng)
+            if resp.status_code == 200:
+                results = (resp.json() or {}).get("results") or []
+                if results:
+                    loc = (results[0].get("geometry") or {}).get("location") or {}
+                    lat, lng = loc.get("lat"), loc.get("lng")
+                    if isinstance(lat, (int, float)) and isinstance(lng, (int, float)):
+                        return float(lat), float(lng)
+
+            # Respaldo con Places API (New) Text Search para nombres de locales, salones o quintas.
+            p_resp = client.post(
+                "https://places.googleapis.com/v1/places:searchText",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": api_key,
+                    "X-Goog-FieldMask": "places.location",
+                },
+                json={"textQuery": clean, "regionCode": "PE", "languageCode": "es", "pageSize": 1},
+            )
+            if p_resp.status_code == 200:
+                places = (p_resp.json() or {}).get("places") or []
+                if places:
+                    loc = places[0].get("location") or {}
+                    lat, lng = loc.get("latitude"), loc.get("longitude")
+                    if isinstance(lat, (int, float)) and isinstance(lng, (int, float)):
+                        return float(lat), float(lng)
     except Exception:
         logger.debug("No se pudo geocodificar dirección con Google Maps: %s", clean)
+    return None
+
+
+def compute_driving_route_google(
+    origin_lat: float,
+    origin_lng: float,
+    dest_lat: float,
+    dest_lng: float,
+) -> tuple[float, int] | None:
+    """Calcula distancia real por carretera (km) y tiempo estimado (min) usando Google Routes API (Essentials)."""
+    api_key = (getattr(settings, "GOOGLE_MAPS_API_KEY", None) or "").strip()
+    if not api_key:
+        return None
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            resp = client.post(
+                "https://routes.googleapis.com/directions/v2:computeRoutes",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": api_key,
+                    "X-Goog-FieldMask": "routes.distanceMeters,routes.duration",
+                },
+                json={
+                    "origin": {"location": {"latLng": {"latitude": origin_lat, "longitude": origin_lng}}},
+                    "destination": {"location": {"latLng": {"latitude": dest_lat, "longitude": dest_lng}}},
+                    "travelMode": "DRIVE",
+                    "routingPreference": "TRAFFIC_UNAWARE",
+                },
+            )
+        if resp.status_code != 200:
+            return None
+        routes = (resp.json() or {}).get("routes") or []
+        if not routes:
+            return None
+        first = routes[0]
+        meters = first.get("distanceMeters")
+        dur_str = str(first.get("duration") or "")
+        seconds = int(dur_str.rstrip("s")) if dur_str.endswith("s") and dur_str[:-1].isdigit() else 0
+        if isinstance(meters, (int, float)) and meters > 0:
+            km = round(float(meters) / 1000.0, 1)
+            minutes = max(1, round(seconds / 60)) if seconds > 0 else max(1, round(km * 2.5))
+            return km, minutes
+    except Exception:
+        logger.debug("No se pudo calcular ruta con Google Routes API.")
     return None
 
 
@@ -303,6 +362,8 @@ def calculate_smart_quote(
     distance_km: float | None = None,
     event_lat: float | None = None,
     event_lng: float | None = None,
+    driving_distance_km: float | None = None,
+    driving_duration_minutes: int | None = None,
     start_time: time | None = None,
     event_date: date | None = None,
     requested_discount: bool = False,
@@ -448,7 +509,16 @@ def calculate_smart_quote(
         and center_lng is not None
         and raw_rings
     ):
-        dist_km = _haversine_km(float(center_lat), float(center_lng), float(event_lat), float(event_lng))
+        dist_km = (
+            float(driving_distance_km)
+            if driving_distance_km is not None and driving_distance_km > 0
+            else _haversine_km(float(center_lat), float(center_lng), float(event_lat), float(event_lng))
+        )
+        eta_suffix = (
+            f" · ~{int(driving_duration_minutes)} min en auto"
+            if driving_duration_minutes is not None and driving_duration_minutes > 0
+            else ""
+        )
         sorted_rings = sorted(
             [r for r in raw_rings if isinstance(r, dict) and float(r.get("radius_km") or 0) > 0],
             key=lambda r: float(r["radius_km"]),
@@ -458,9 +528,9 @@ def calculate_smart_quote(
             zone_surcharge = round(float(matched_ring.get("surcharge") or 0.0), 2)
             ring_label = (matched_ring.get("label") or "").strip()
             matched_zone_label = (
-                f"{ring_label} ({dist_km:.1f} km)"
+                f"{ring_label} ({dist_km:.1f} km{eta_suffix})"
                 if ring_label
-                else f"Radio hasta {float(matched_ring['radius_km']):g} km ({dist_km:.1f} km)"
+                else f"Radio hasta {float(matched_ring['radius_km']):g} km ({dist_km:.1f} km{eta_suffix})"
             )
             out_of_coverage = False
         elif sorted_rings:
@@ -556,6 +626,8 @@ def calculate_smart_quote(
         "special_date_label": special_label,
         "discount_applied": discount_applied,
         "negotiation_note": negotiation_note,
+        "driving_distance_km": driving_distance_km,
+        "driving_duration_minutes": driving_duration_minutes,
         "final_price": final_price,
         "out_of_coverage": out_of_coverage,
         "summary": " | ".join(parts) + f" → Total: S/ {final_price:.2f}",
@@ -2309,6 +2381,35 @@ def process_assistant_turn(
         if geo is not None:
             current_data["event_lat"], current_data["event_lng"] = geo
 
+    # 5c. Calcular distancia/tiempo real en auto (Google Routes API) una sola vez por par de coordenadas
+    c_lat = (
+        config.coverage_center_lat
+        if getattr(config, "coverage_center_lat", None) is not None
+        else getattr(profile, "coverage_center_lat", None)
+    )
+    c_lng = (
+        config.coverage_center_lng
+        if getattr(config, "coverage_center_lng", None) is not None
+        else getattr(profile, "coverage_center_lng", None)
+    )
+    if (
+        c_lat is not None
+        and c_lng is not None
+        and current_data.get("event_lat") is not None
+        and current_data.get("event_lng") is not None
+    ):
+        route_key = f"{float(c_lat):.4f},{float(c_lng):.4f}->{float(current_data['event_lat']):.4f},{float(current_data['event_lng']):.4f}"
+        if current_data.get("route_coords_key") != route_key:
+            route = compute_driving_route_google(
+                float(c_lat),
+                float(c_lng),
+                float(current_data["event_lat"]),
+                float(current_data["event_lng"]),
+            )
+            current_data["route_coords_key"] = route_key
+            if route is not None:
+                current_data["driving_distance_km"], current_data["driving_duration_minutes"] = route
+
     # 6. Calcular cotización inteligente según reglas del perfil
     quote = calculate_smart_quote(
         profile,
@@ -2319,6 +2420,8 @@ def process_assistant_turn(
         address=current_data.get("location_address"),
         event_lat=current_data.get("event_lat"),
         event_lng=current_data.get("event_lng"),
+        driving_distance_km=current_data.get("driving_distance_km"),
+        driving_duration_minutes=current_data.get("driving_duration_minutes"),
         start_time=st_time_obj,
         event_date=ev_date_obj,
         requested_discount=bool(current_data.get("requested_discount")),

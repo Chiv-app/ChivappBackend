@@ -351,6 +351,7 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
     from app.services.musician_assistant import (
         _default_packages_for_profile,
         calculate_smart_quote,
+        compute_driving_route_google,
         geocode_address_google,
     )
 
@@ -375,6 +376,34 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
         geo = geocode_address_google(addr_query)
         if geo is not None:
             state["event_lat"], state["event_lng"] = geo
+
+    c_lat = (
+        turn.config.coverage_center_lat
+        if getattr(turn.config, "coverage_center_lat", None) is not None
+        else getattr(turn.profile, "coverage_center_lat", None)
+    )
+    c_lng = (
+        turn.config.coverage_center_lng
+        if getattr(turn.config, "coverage_center_lng", None) is not None
+        else getattr(turn.profile, "coverage_center_lng", None)
+    )
+    if (
+        c_lat is not None
+        and c_lng is not None
+        and state.get("event_lat") is not None
+        and state.get("event_lng") is not None
+    ):
+        route_key = f"{float(c_lat):.4f},{float(c_lng):.4f}->{float(state['event_lat']):.4f},{float(state['event_lng']):.4f}"
+        if state.get("route_coords_key") != route_key:
+            route = compute_driving_route_google(
+                float(c_lat),
+                float(c_lng),
+                float(state["event_lat"]),
+                float(state["event_lng"]),
+            )
+            state["route_coords_key"] = route_key
+            if route is not None:
+                state["driving_distance_km"], state["driving_duration_minutes"] = route
     note: str | None = None
     if args.get("wants_cheaper"):
         packages = list(turn.config.packages or []) or _default_packages_for_profile(turn.profile)
@@ -404,6 +433,8 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
         address=state.get("location_address"),
         event_lat=state.get("event_lat"),
         event_lng=state.get("event_lng"),
+        driving_distance_km=state.get("driving_distance_km"),
+        driving_duration_minutes=state.get("driving_duration_minutes"),
         start_time=start,
         event_date=ev_date,
         requested_discount=bool(state.get("requested_discount")),
@@ -419,6 +450,9 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
         "fuera_de_cobertura": bool(quote.get("out_of_coverage")),
         "descuento_aplicado": quote.get("discount_applied") or 0,
     }
+    if quote.get("driving_duration_minutes"):
+        result["tiempo_viaje_min"] = quote["driving_duration_minutes"]
+        result["distancia_carretera_km"] = quote["driving_distance_km"]
     if quote.get("negotiation_note"):
         note = f"{note} {quote['negotiation_note']}".strip() if note else quote["negotiation_note"]
     if note:
