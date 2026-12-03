@@ -1,4 +1,5 @@
 import logging
+import uuid
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
@@ -48,7 +49,12 @@ from app.schemas.settlement import (
     PlatformPaymentInstructionsOut,
     PlatformPaymentInstructionsUpdate,
 )
-from app.schemas.assistant import AssistantLimitsOut, AssistantLimitsUpdate
+from app.schemas.assistant import (
+    AdminMusicianAssistantOverrideIn,
+    AdminMusicianAssistantRowOut,
+    AssistantLimitsOut,
+    AssistantLimitsUpdate,
+)
 
 from app.schemas.profiles import (
     ContractorProfileAdminOut,
@@ -1529,6 +1535,8 @@ def get_admin_assistant_limits(
     return AssistantLimitsOut(
         monthly_ai_calls_per_musician=limits.monthly_ai_calls_per_musician,
         monthly_audio_per_musician=limits.monthly_audio_per_musician,
+        monthly_sim_calls_per_musician=limits.monthly_sim_calls_per_musician,
+        max_messages_per_contact_per_hour=limits.max_messages_per_contact_per_hour,
         daily_ai_calls_global=limits.daily_ai_calls_global,
         global_calls_today=get_global_calls_today(db),
     )
@@ -1546,6 +1554,8 @@ def update_admin_assistant_limits(
     row = get_or_create_settings_row(db)
     row.monthly_ai_calls_per_musician = payload.monthly_ai_calls_per_musician
     row.monthly_audio_per_musician = payload.monthly_audio_per_musician
+    row.monthly_sim_calls_per_musician = payload.monthly_sim_calls_per_musician
+    row.max_messages_per_contact_per_hour = payload.max_messages_per_contact_per_hour
     row.daily_ai_calls_global = payload.daily_ai_calls_global
     record_admin_audit(
         db,
@@ -1556,6 +1566,8 @@ def update_admin_assistant_limits(
         before_state={
             "monthly_ai_calls_per_musician": before.monthly_ai_calls_per_musician,
             "monthly_audio_per_musician": before.monthly_audio_per_musician,
+            "monthly_sim_calls_per_musician": before.monthly_sim_calls_per_musician,
+            "max_messages_per_contact_per_hour": before.max_messages_per_contact_per_hour,
             "daily_ai_calls_global": before.daily_ai_calls_global,
         },
         after_state=payload.model_dump(),
@@ -1564,6 +1576,191 @@ def update_admin_assistant_limits(
     return AssistantLimitsOut(
         **payload.model_dump(),
         global_calls_today=get_global_calls_today(db),
+    )
+
+
+@router.get("/assistant-musicians", response_model=list[AdminMusicianAssistantRowOut])
+def list_admin_assistant_musicians(
+    q: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=200),
+    _: User = Depends(deps.get_current_admin),
+    db: Session = Depends(deps.get_db),
+):
+    """Listado de músicos con su consumo mensual de IA (WhatsApp, audios, simulador) y overrides."""
+    from app.models.musician_assistant import AssistantUsageCounter, MusicianWhatsAppChannel
+    from app.services.assistant_usage import current_month_key, get_limits
+
+    limits = get_limits(db)
+    month = current_month_key()
+
+    users_q = db.query(User).filter(User.role == UserRole.musician)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        users_q = users_q.filter(
+            (User.fullname.ilike(like)) | (User.email.ilike(like))
+        )
+    musicians = users_q.order_by(User.created_at.desc()).limit(limit).all()
+    if not musicians:
+        return []
+
+    user_ids = [u.id for u in musicians]
+    profiles = (
+        db.query(MusicianProfile)
+        .filter(MusicianProfile.user_id.in_(user_ids))
+        .order_by(MusicianProfile.is_primary.desc(), MusicianProfile.created_at.asc())
+        .all()
+    )
+    stage_by_user: dict[uuid.UUID, str] = {}
+    for p in profiles:
+        if p.user_id not in stage_by_user:
+            stage_by_user[p.user_id] = p.stage_name
+
+    channels = (
+        db.query(MusicianWhatsAppChannel)
+        .filter(MusicianWhatsAppChannel.user_id.in_(user_ids))
+        .all()
+    )
+    channel_by_user = {c.user_id: c for c in channels}
+
+    counter_keys: list[str] = []
+    for uid in user_ids:
+        counter_keys.append(f"ai:user:{uid}:{month}")
+        counter_keys.append(f"audio:user:{uid}:{month}")
+        counter_keys.append(f"sim:user:{uid}:{month}")
+    counters = (
+        db.query(AssistantUsageCounter)
+        .filter(AssistantUsageCounter.key.in_(counter_keys))
+        .all()
+    )
+    count_map = {c.key: int(c.count or 0) for c in counters}
+
+    rows: list[AdminMusicianAssistantRowOut] = []
+    for u in musicians:
+        ch = channel_by_user.get(u.id)
+        rows.append(
+            AdminMusicianAssistantRowOut(
+                user_id=u.id,
+                fullname=u.fullname,
+                email=u.email,
+                stage_name=stage_by_user.get(u.id),
+                whatsapp_connected=bool(ch and ch.phone_number_id),
+                ai_calls_used=count_map.get(f"ai:user:{u.id}:{month}", 0),
+                ai_calls_limit=(
+                    int(ch.ai_calls_limit_override)
+                    if ch and ch.ai_calls_limit_override is not None
+                    else limits.monthly_ai_calls_per_musician
+                ),
+                audio_used=count_map.get(f"audio:user:{u.id}:{month}", 0),
+                audio_limit=(
+                    int(ch.audio_limit_override)
+                    if ch and ch.audio_limit_override is not None
+                    else limits.monthly_audio_per_musician
+                ),
+                sim_calls_used=count_map.get(f"sim:user:{u.id}:{month}", 0),
+                sim_calls_limit=(
+                    int(ch.sim_calls_limit_override)
+                    if ch and ch.sim_calls_limit_override is not None
+                    else limits.monthly_sim_calls_per_musician
+                ),
+                ai_calls_limit_override=ch.ai_calls_limit_override if ch else None,
+                audio_limit_override=ch.audio_limit_override if ch else None,
+                sim_calls_limit_override=ch.sim_calls_limit_override if ch else None,
+                admin_paused=bool(ch.admin_paused) if ch else False,
+                admin_pause_reason=ch.admin_pause_reason if ch else None,
+            )
+        )
+
+    rows.sort(
+        key=lambda r: (
+            r.admin_paused,
+            r.ai_calls_used + r.sim_calls_used + r.audio_used,
+            r.whatsapp_connected,
+        ),
+        reverse=True,
+    )
+    return rows
+
+
+@router.put("/assistant-musicians/{user_id}", response_model=AdminMusicianAssistantRowOut)
+def update_admin_assistant_musician(
+    user_id: uuid.UUID,
+    payload: AdminMusicianAssistantOverrideIn,
+    current_admin: User = Depends(deps.get_current_admin),
+    db: Session = Depends(deps.get_db),
+):
+    """Ajusta cupos individuales o pausa/reactiva la IA de un músico específico."""
+    from app.services.assistant_usage import get_user_usage
+    from app.services.musician_assistant import get_or_create_whatsapp_channel
+
+    musician = db.query(User).filter(User.id == user_id, User.role == UserRole.musician).first()
+    if not musician:
+        raise HTTPException(status_code=404, detail="Músico no encontrado.")
+
+    ch = get_or_create_whatsapp_channel(db, musician)
+    before = {
+        "ai_calls_limit_override": ch.ai_calls_limit_override,
+        "audio_limit_override": ch.audio_limit_override,
+        "sim_calls_limit_override": ch.sim_calls_limit_override,
+        "admin_paused": bool(ch.admin_paused),
+        "admin_pause_reason": ch.admin_pause_reason,
+    }
+    fields = payload.model_fields_set
+    if "ai_calls_limit_override" in fields:
+        ch.ai_calls_limit_override = payload.ai_calls_limit_override
+    if "audio_limit_override" in fields:
+        ch.audio_limit_override = payload.audio_limit_override
+    if "sim_calls_limit_override" in fields:
+        ch.sim_calls_limit_override = payload.sim_calls_limit_override
+    if "admin_paused" in fields and payload.admin_paused is not None:
+        ch.admin_paused = payload.admin_paused
+        if not payload.admin_paused:
+            ch.admin_pause_reason = None
+    if "admin_pause_reason" in fields:
+        ch.admin_pause_reason = (payload.admin_pause_reason or "").strip() or None
+
+    after = {
+        "ai_calls_limit_override": ch.ai_calls_limit_override,
+        "audio_limit_override": ch.audio_limit_override,
+        "sim_calls_limit_override": ch.sim_calls_limit_override,
+        "admin_paused": bool(ch.admin_paused),
+        "admin_pause_reason": ch.admin_pause_reason,
+    }
+    record_admin_audit(
+        db,
+        admin_user=current_admin,
+        action="assistant_musician.override",
+        target_type="musician_whatsapp_channel",
+        target_id=str(ch.id),
+        before_state=before,
+        after_state=after,
+    )
+    db.commit()
+    db.refresh(ch)
+
+    usage = get_user_usage(db, musician.id)
+    profile = (
+        db.query(MusicianProfile)
+        .filter(MusicianProfile.user_id == musician.id)
+        .order_by(MusicianProfile.is_primary.desc(), MusicianProfile.created_at.asc())
+        .first()
+    )
+    return AdminMusicianAssistantRowOut(
+        user_id=musician.id,
+        fullname=musician.fullname,
+        email=musician.email,
+        stage_name=profile.stage_name if profile else None,
+        whatsapp_connected=bool(ch.phone_number_id),
+        ai_calls_used=usage.ai_calls_used,
+        ai_calls_limit=usage.ai_calls_limit,
+        audio_used=usage.audio_used,
+        audio_limit=usage.audio_limit,
+        sim_calls_used=usage.sim_calls_used,
+        sim_calls_limit=usage.sim_calls_limit,
+        ai_calls_limit_override=ch.ai_calls_limit_override,
+        audio_limit_override=ch.audio_limit_override,
+        sim_calls_limit_override=ch.sim_calls_limit_override,
+        admin_paused=bool(ch.admin_paused),
+        admin_pause_reason=ch.admin_pause_reason,
     )
 
 

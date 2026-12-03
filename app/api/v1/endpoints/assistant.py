@@ -228,6 +228,10 @@ def get_assistant_usage(
         ai_calls_limit=usage.ai_calls_limit,
         audio_used=usage.audio_used,
         audio_limit=usage.audio_limit,
+        sim_calls_used=usage.sim_calls_used,
+        sim_calls_limit=usage.sim_calls_limit,
+        admin_paused=usage.admin_paused,
+        admin_pause_reason=usage.admin_pause_reason,
     )
 
 
@@ -440,7 +444,7 @@ def update_whatsapp_channel_settings(
             np = normalize_phone(p) or (p or "").strip()
             if np and np not in cleaned:
                 cleaned.append(np)
-        channel.ignored_phones = cleaned[:100]
+        channel.ignored_phones = cleaned[:1000]
 
     db.commit()
     db.refresh(channel)
@@ -511,6 +515,61 @@ def update_assistant_conversation_status(
         raise HTTPException(status_code=404, detail="Conversación no encontrada.")
 
     conv.status = payload.status
+    db.commit()
+    db.refresh(conv)
+    return AssistantConversationOut(
+        id=conv.id,
+        profile_id=conv.profile_id,
+        profile_name=conv.profile.stage_name if conv.profile else None,
+        channel=conv.channel,
+        client_phone=conv.client_phone,
+        client_name=conv.client_name,
+        status=conv.status,
+        escalation_reason=conv.escalation_reason,
+        extracted_data=dict(conv.extracted_data or {}),
+        messages=list(conv.messages or []),
+        last_booking_link_token=(
+            conv.last_booking_link.token if conv.last_booking_link else None
+        ),
+        last_message_at=conv.last_message_at,
+        created_at=conv.created_at,
+    )
+
+
+@router.post("/assistant/conversations/{conversation_id}/block-contact", response_model=AssistantConversationOut)
+def block_conversation_contact(
+    conversation_id: UUID,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """Agrega el teléfono de esta conversación a la lista de exclusión y pausa la IA en el chat."""
+    _assert_musician_user(current_user)
+    conv = (
+        db.query(AssistantConversation)
+        .options(
+            joinedload(AssistantConversation.profile),
+            joinedload(AssistantConversation.last_booking_link),
+        )
+        .filter(
+            AssistantConversation.id == conversation_id,
+            AssistantConversation.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversación no encontrada.")
+
+    norm_phone = normalize_phone(conv.client_phone) if conv.client_phone else None
+    if norm_phone:
+        wa_channel = get_or_create_whatsapp_channel(db, current_user)
+        existing = list(wa_channel.ignored_phones or [])
+        norm_existing = [normalize_phone(p) or p for p in existing if p]
+        if norm_phone not in norm_existing:
+            norm_existing.append(norm_phone)
+        wa_channel.ignored_phones = norm_existing[:1000]
+
+    conv.status = "paused_by_musician"
+    conv.escalation_reason = "Contacto agregado a tu lista de números excluidos"
     db.commit()
     db.refresh(conv)
     return AssistantConversationOut(

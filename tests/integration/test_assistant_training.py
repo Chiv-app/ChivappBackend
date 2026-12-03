@@ -411,3 +411,37 @@ def test_agent_tone_and_voice_reach_the_prompt(client, db_session, engine):
 
     system = engine.seen[0]["system"]
     assert "Trato de usted" in system and "Con gusto, ya te cuento." in system
+
+
+def test_knowledge_extract_endpoint_returns_structured_qa_and_rejects_short_text(
+    client, db_session, monkeypatch
+):
+    profile, _ = _musician(db_session)
+    _login(client, db_session, profile)
+    monkeypatch.setattr("app.core.config.settings.GEMINI_API_KEY", None)
+
+    short_res = client.post(
+        "/api/v1/assistant/knowledge/extract",
+        json={"raw_text": "Hola mundo"},
+    )
+    assert short_res.status_code == 422
+
+    raw_text = (
+        "Hola! Claro que sí, con gusto te cuento sobre nuestras serenatas.\n"
+        "Llevamos equipo de sonido propio y vestimenta de gala en negro o blanco.\n"
+        "¿Pueden tocar canciones especiales? Sí, aceptamos hasta 3 canciones especiales con 48h de anticipación.\n"
+        "Llegamos 15 minutos antes del show para coordinar la sorpresa.\n"
+    )
+    res = client.post(
+        "/api/v1/assistant/knowledge/extract",
+        json={"raw_text": raw_text},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["used_ai"] is False
+    assert len(body["knowledge_items"]) >= 2
+    assert all(
+        len(item["question"]) >= 3 and len(item["answer"]) >= 3
+        for item in body["knowledge_items"]
+    )
+    assert isinstance(body["voice_examples"], list)

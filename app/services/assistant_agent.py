@@ -808,7 +808,7 @@ def run_agent_turn(
     """Atiende el turno con el modelo y las herramientas. None = que lo atienda el motor por reglas."""
     if not (getattr(settings, "GEMINI_API_KEY", None) or "").strip():
         return None
-    if not consume_ai_call(db, user.id):
+    if not consume_ai_call(db, user.id, channel=channel_type):
         return None  # sin cupo: el motor por reglas sigue cotizando sin el modelo
 
     turn = AgentTurn(

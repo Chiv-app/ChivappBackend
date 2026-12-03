@@ -87,10 +87,17 @@ class MusicianWhatsAppChannel(Base):
 
     is_active = Column(Boolean, nullable=False, default=True, server_default=text("true"))
     auto_pause_on_human_reply = Column(Boolean, nullable=False, default=True, server_default=text("true"))
-    # Por defecto el asistente NO descarta a los integrantes: el músico lo activa si lo necesita.
-    ignore_ensemble_members = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    # Por defecto protege a los integrantes de la agrupación para no responderles como clientes.
+    ignore_ensemble_members = Column(Boolean, nullable=False, default=True, server_default=text("true"))
     ignore_personal_chats = Column(Boolean, nullable=False, default=True, server_default=text("true"))
     ignored_phones = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+
+    # Overrides individuales de cupo y pausa de emergencia administrados por Admin.
+    ai_calls_limit_override = Column(Integer, nullable=True)
+    audio_limit_override = Column(Integer, nullable=True)
+    sim_calls_limit_override = Column(Integer, nullable=True)
+    admin_paused = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    admin_pause_reason = Column(String(255), nullable=True)
 
     connected_at = Column(UTCDateTime, nullable=True)
     created_at = Column(UTCDateTime, default=datetime.utcnow)
@@ -124,6 +131,10 @@ class AssistantPlatformSettings(Base):
     monthly_ai_calls_per_musician = Column(Integer, nullable=False, default=300, server_default=text("300"))
     # Audios transcritos por músico y mes (cada audio cuenta también como llamada al modelo).
     monthly_audio_per_musician = Column(Integer, nullable=False, default=60, server_default=text("60"))
+    # Pruebas en el Simulador en vivo por músico y mes (cupo separado para no gastar WhatsApp real).
+    monthly_sim_calls_per_musician = Column(Integer, nullable=False, default=60, server_default=text("60"))
+    # Límite anti-spam: máximo de mensajes por contacto y hora antes de pausar el chat.
+    max_messages_per_contact_per_hour = Column(Integer, nullable=False, default=20, server_default=text("20"))
     # Freno de emergencia: llamadas al modelo de toda la plataforma por día.
     daily_ai_calls_global = Column(Integer, nullable=False, default=3000, server_default=text("3000"))
     updated_at = Column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

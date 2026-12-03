@@ -473,3 +473,133 @@ def preview_compare(profile: Any, saved: Any, proposed: Any) -> list[dict[str, A
             }
         )
     return result
+
+
+def _heuristic_extract_training(raw_text: str) -> dict[str, Any]:
+    """Respaldo determinístico si Gemini no está configurado o falla la red."""
+    import re
+
+    clean = re.sub(r"\s+", " ", raw_text).strip()
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", clean) if len(s.strip()) >= 8]
+    knowledge_items: list[dict[str, str]] = []
+    voice_examples: list[str] = []
+
+    rules: list[tuple[tuple[str, ...], str]] = [
+        (("cancion", "repertorio", "tema", "pedido", "especial"), "¿Aceptan canciones especiales o a pedido?"),
+        (("sonido", "equipo", "microfono", "luces", "parlante", "traje", "vestuario", "charro"), "¿Qué incluye el show y qué equipo llevan?"),
+        (("no toca", "no hace", "no realiza", "no vamos", "no acepta", "politic"), "¿Qué tipos de eventos o pedidos no realizan?"),
+        (("anticip", "antes", "dias", "semanas", "reserva"), "¿Con cuánto tiempo de anticipación conviene reservar?"),
+        (("incluye", "serenata", "show", "integrante", "musico", "hora", "duracion"), "¿Cómo es su presentación y qué incluye?"),
+        (("zona", "playa", "fuera", "provincia", "viaj", "movilidad", "viatico"), "¿Se presentan fuera de su ciudad o en otras zonas?"),
+    ]
+    used_questions: set[str] = set()
+
+    for sentence in sentences:
+        low = sentence.lower()
+        if any(greet in low for greet in ("hola", "buen dia", "buenas", "qué gusto", "que gusto", "saludos")) and len(sentence) <= 280:
+            if len(voice_examples) < 3 and sentence not in voice_examples:
+                voice_examples.append(sentence)
+            continue
+        matched_q: str | None = None
+        for keywords, question in rules:
+            if any(k in low for k in keywords) and question not in used_questions and not is_contract_topic(question):
+                matched_q = question
+                break
+        if matched_q:
+            used_questions.add(matched_q)
+            knowledge_items.append({"question": matched_q, "answer": sentence[:1500]})
+
+    if not knowledge_items and clean:
+        fallback_q = "¿Cómo funciona tu servicio musical?"
+        knowledge_items.append({"question": fallback_q, "answer": clean[:1500]})
+
+    return {
+        "knowledge_items": knowledge_items[:8],
+        "voice_examples": voice_examples[:3],
+        "used_ai": False,
+    }
+
+
+def extract_training_from_text(raw_text: str) -> dict[str, Any]:
+    """Extrae preguntas frecuentes y ejemplos de voz a partir de un texto libre o dictado."""
+    import json
+    import logging
+
+    import httpx
+
+    from app.core.config import settings
+
+    text = (raw_text or "").strip()
+    api_key = (getattr(settings, "GEMINI_API_KEY", None) or "").strip()
+    model = (getattr(settings, "GEMINI_MODEL", None) or "gemini-2.5-flash").strip()
+
+    if not api_key:
+        return _heuristic_extract_training(text)
+
+    prompt = (
+        "Eres un experto en entrenamiento de asistentes virtuales para músicos y agrupaciones en Chivapp.\n"
+        "A partir del texto del músico (dictado por voz o mensaje de WhatsApp), extrae SOLO información "
+        "que realmente esté en el texto (no inventes datos).\n"
+        "NO incluyas preguntas sobre reembolsos, políticas de cancelación ni formas de pago fuera de Chivapp.\n"
+        "Devuelve EXCLUSIVAMENTE un JSON válido con esta estructura:\n"
+        '{"knowledge_items": [{"question": "¿...?", "answer": "..."}], "voice_examples": ["..."]}\n'
+        "- knowledge_items: máximo 8 pares pregunta/respuesta útiles y concretos en español.\n"
+        "- voice_examples: máximo 3 frases cortas (<= 240 caracteres) que reflejen cómo saluda o escribe el músico.\n\n"
+        f"Texto del músico:\n{text}"
+    )
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    try:
+        with httpx.Client(timeout=18.0) as client:
+            resp = client.post(
+                url,
+                params={"key": api_key},
+                json={
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "generationConfig": {
+                        "temperature": 0.2,
+                        "responseMimeType": "application/json",
+                    },
+                },
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            raw_json = body["candidates"][0]["content"]["parts"][0]["text"]
+            parsed = json.loads(raw_json)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("extract_training_from_text fallback: %s", exc)
+        return _heuristic_extract_training(text)
+
+    items: list[dict[str, str]] = []
+    seen_q: set[str] = set()
+    for entry in parsed.get("knowledge_items") or []:
+        if not isinstance(entry, dict):
+            continue
+        q = str(entry.get("question") or "").strip()[:300]
+        a = str(entry.get("answer") or "").strip()[:2000]
+        if len(q) < 4 or len(a) < 3 or is_contract_topic(q):
+            continue
+        key = q.lower()
+        if key in seen_q:
+            continue
+        seen_q.add(key)
+        items.append({"question": q, "answer": a})
+        if len(items) >= 8:
+            break
+
+    voices: list[str] = []
+    for ex in parsed.get("voice_examples") or []:
+        s = str(ex or "").strip()[:280]
+        if len(s) >= 6 and s not in voices:
+            voices.append(s)
+        if len(voices) >= 3:
+            break
+
+    if not items and not voices:
+        return _heuristic_extract_training(text)
+
+    return {
+        "knowledge_items": items,
+        "voice_examples": voices,
+        "used_ai": True,
+    }

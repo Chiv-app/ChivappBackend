@@ -57,33 +57,16 @@ def _musician_with_member(db: Session) -> User:
     return user
 
 
-def test_canal_nuevo_no_filtra_integrantes_por_defecto_pero_si_chats_personales(db_session: Session):
+def test_canal_nuevo_filtra_integrantes_y_chats_personales_por_defecto(db_session: Session):
     user = _musician_with_member(db_session)
     channel = get_or_create_whatsapp_channel(db_session, user)
-    assert channel.ignore_ensemble_members is False
+    assert channel.ignore_ensemble_members is True
     assert channel.ignore_personal_chats is True
 
 
-def test_integrante_recibe_respuesta_con_el_flag_por_defecto(db_session: Session):
+def test_integrante_se_ignora_con_el_flag_por_defecto(db_session: Session):
     user = _musician_with_member(db_session)
     channel = get_or_create_whatsapp_channel(db_session, user)
-    ignore, reason = should_ignore_incoming_message(
-        db_session,
-        user=user,
-        channel=channel,
-        client_phone=MEMBER_PHONE,
-        message_text="Quiero cotizar un cumpleaños",
-        is_new_conversation=True,
-    )
-    assert ignore is False
-    assert reason is None
-
-
-def test_integrante_se_ignora_si_el_musico_activa_el_flag(db_session: Session):
-    user = _musician_with_member(db_session)
-    channel = get_or_create_whatsapp_channel(db_session, user)
-    channel.ignore_ensemble_members = True
-    db_session.commit()
     ignore, reason = should_ignore_incoming_message(
         db_session,
         user=user,
@@ -94,6 +77,23 @@ def test_integrante_se_ignora_si_el_musico_activa_el_flag(db_session: Session):
     )
     assert ignore is True
     assert reason and "integrante" in reason.lower()
+
+
+def test_integrante_recibe_respuesta_si_el_musico_desactiva_el_flag(db_session: Session):
+    user = _musician_with_member(db_session)
+    channel = get_or_create_whatsapp_channel(db_session, user)
+    channel.ignore_ensemble_members = False
+    db_session.commit()
+    ignore, reason = should_ignore_incoming_message(
+        db_session,
+        user=user,
+        channel=channel,
+        client_phone=MEMBER_PHONE,
+        message_text="Quiero cotizar un cumpleaños",
+        is_new_conversation=True,
+    )
+    assert ignore is False
+    assert reason is None
 
 
 class _FakeResponse:

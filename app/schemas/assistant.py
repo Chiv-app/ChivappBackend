@@ -105,12 +105,16 @@ class WhatsAppChannelOut(BaseModel):
 
 
 class AssistantUsageOut(BaseModel):
-    """Uso del cupo mensual de IA del músico."""
+    """Uso del cupo mensual de IA del músico (WhatsApp real, audios y simulador)."""
 
     ai_calls_used: int
     ai_calls_limit: int
     audio_used: int
     audio_limit: int
+    sim_calls_used: int = 0
+    sim_calls_limit: int = 60
+    admin_paused: bool = False
+    admin_pause_reason: Optional[str] = None
 
 
 class AssistantLimitsUpdate(BaseModel):
@@ -118,11 +122,40 @@ class AssistantLimitsUpdate(BaseModel):
 
     monthly_ai_calls_per_musician: int = Field(..., ge=0, le=1_000_000)
     monthly_audio_per_musician: int = Field(..., ge=0, le=1_000_000)
+    monthly_sim_calls_per_musician: int = Field(default=60, ge=0, le=1_000_000)
+    max_messages_per_contact_per_hour: int = Field(default=20, ge=0, le=500)
     daily_ai_calls_global: int = Field(..., ge=0, le=1_000_000)
 
 
 class AssistantLimitsOut(AssistantLimitsUpdate):
     global_calls_today: int = 0
+
+
+class AdminMusicianAssistantRowOut(BaseModel):
+    user_id: UUID
+    fullname: str
+    email: str
+    stage_name: Optional[str] = None
+    whatsapp_connected: bool = False
+    ai_calls_used: int = 0
+    ai_calls_limit: int = 300
+    audio_used: int = 0
+    audio_limit: int = 60
+    sim_calls_used: int = 0
+    sim_calls_limit: int = 60
+    ai_calls_limit_override: Optional[int] = None
+    audio_limit_override: Optional[int] = None
+    sim_calls_limit_override: Optional[int] = None
+    admin_paused: bool = False
+    admin_pause_reason: Optional[str] = None
+
+
+class AdminMusicianAssistantOverrideIn(BaseModel):
+    ai_calls_limit_override: Optional[int] = Field(default=None, ge=0, le=1_000_000)
+    audio_limit_override: Optional[int] = Field(default=None, ge=0, le=1_000_000)
+    sim_calls_limit_override: Optional[int] = Field(default=None, ge=0, le=1_000_000)
+    admin_paused: Optional[bool] = None
+    admin_pause_reason: Optional[str] = Field(default=None, max_length=255)
 
 
 class AssistantChatTurnRequest(BaseModel):
@@ -278,4 +311,19 @@ class PreviewScenarioOut(BaseModel):
     current_summary: str
     proposed_summary: str
     changed: bool
+
+
+class KnowledgeExtractIn(BaseModel):
+    raw_text: str = Field(..., min_length=15, max_length=4000)
+
+
+class KnowledgeExtractItemOut(BaseModel):
+    question: str
+    answer: str
+
+
+class KnowledgeExtractOut(BaseModel):
+    knowledge_items: list[KnowledgeExtractItemOut] = Field(default_factory=list)
+    voice_examples: list[str] = Field(default_factory=list)
+    used_ai: bool = False
 

@@ -47,7 +47,11 @@ from app.services.assistant_training import (
     match_faq,
     tone_prompt,
 )
-from app.services.assistant_usage import AssistantQuotaExceeded, consume_ai_call
+from app.services.assistant_usage import (
+    AssistantQuotaExceeded,
+    consume_ai_call,
+    consume_contact_message_slot,
+)
 from app.services.availability_match import assert_musician_available
 from app.services.booking_notifications import notify_user
 from app.services.calendar_service import get_busy_blocks
@@ -216,7 +220,7 @@ def get_or_create_whatsapp_channel(
             webhook_verify_token=secrets.token_urlsafe(16),
             is_active=True,
             auto_pause_on_human_reply=True,
-            ignore_ensemble_members=False,
+            ignore_ensemble_members=True,
             ignore_personal_chats=True,
             ignored_phones=[],
         )
@@ -975,6 +979,7 @@ def _call_gemini_interaction(
     usage_db: Session | None = None,
     usage_user_id: Any = None,
     has_audio: bool = False,
+    usage_channel: str = "whatsapp",
 ) -> dict[str, Any] | None:
     """Llama a Gemini Interactions API (`POST /v1beta/interactions` con `gemini-3.8-flash`) y, si la clave
     estándar de Google AI Studio no tiene habilitado `/v1beta/interactions`, hace fallback automático a
@@ -990,8 +995,8 @@ def _call_gemini_interaction(
     if usage_db is None or usage_user_id is None:
         logger.error("Llamada al modelo sin contexto de cupo: se descarta.")
         return None
-    if not consume_ai_call(usage_db, usage_user_id, audio=has_audio):
-        raise AssistantQuotaExceeded("audio" if has_audio else "ai")
+    if not consume_ai_call(usage_db, usage_user_id, audio=has_audio, channel=usage_channel):
+        raise AssistantQuotaExceeded("audio" if has_audio else ("sim" if usage_channel == "simulator" else "ai"))
 
     target_model = model or getattr(settings, "GEMINI_MODEL", "gemini-3.8-flash") or "gemini-3.8-flash"
     payload: dict[str, Any] = {
@@ -1942,7 +1947,7 @@ def process_assistant_turn(
     # 3. En WhatsApp, verificar si el chat debe ser ignorado (personal / integrante) o está pausado
     if channel_type == "whatsapp":
         wa_channel = get_or_create_whatsapp_channel(db, user)
-        if not wa_channel.is_active or not config.enabled:
+        if not wa_channel.is_active or wa_channel.admin_paused or not config.enabled:
             db.commit()
             return {
                 "conversation": conversation,
@@ -1971,6 +1976,39 @@ def process_assistant_turn(
         if ignore:
             conversation.status = "ignored_personal"
             conversation.escalation_reason = reason
+            db.commit()
+            return {
+                "conversation": conversation,
+                "profile": profile,
+                "reply": None,
+                "quote": None,
+                "booking_link": None,
+            }
+        norm_phone = normalize_phone(conversation.client_phone) if conversation.client_phone else None
+        if norm_phone and not consume_contact_message_slot(db, user.id, norm_phone):
+            conversation.status = "paused_by_musician"
+            conversation.escalation_reason = "Pausado por actividad inusual (límite anti-spam)"
+            try:
+                from app.models.notification import Notification
+
+                db.add(
+                    Notification(
+                        user_id=user.id,
+                        type="assistant_spam_paused",
+                        title="Chat pausado por actividad inusual",
+                        message=(
+                            f"El contacto {conversation.client_name or conversation.client_phone} "
+                            "envió demasiados mensajes en poco tiempo. Pausamos la IA en este chat "
+                            "para proteger tu cupo; puedes reactivarlo cuando gustes."
+                        ),
+                        meta={
+                            "conversation_id": str(conversation.id),
+                            "link": f"/musician/assistant?tab=conversations&conv={conversation.id}",
+                        },
+                    )
+                )
+            except Exception:
+                logger.exception("No se pudo crear notificación de anti-spam.")
             db.commit()
             return {
                 "conversation": conversation,

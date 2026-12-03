@@ -22,6 +22,8 @@ from app.schemas.assistant import (
     ConfigVersionOut,
     KnowledgeEntryIn,
     KnowledgeEntryOut,
+    KnowledgeExtractIn,
+    KnowledgeExtractOut,
     PendingAnswerIn,
     PendingQuestionOut,
     PreviewCompareIn,
@@ -100,6 +102,22 @@ def create_knowledge(
     db.commit()
     db.refresh(entry)
     return entry
+
+
+@router.post("/assistant/knowledge/extract", response_model=KnowledgeExtractOut)
+def extract_knowledge_from_text(
+    payload: KnowledgeExtractIn,
+    profile_id: UUID | None = Query(default=None),
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    from app.services.assistant_usage import consume_extract_call
+
+    _assert_musician_user(current_user)
+    _resolve_target_profile(db, current_user, profile_id)
+    if not consume_extract_call(db, current_user.id):
+        return training._heuristic_extract_training(payload.raw_text)
+    return training.extract_training_from_text(payload.raw_text)
 
 
 @router.put("/assistant/knowledge/{entry_id}", response_model=KnowledgeEntryOut)

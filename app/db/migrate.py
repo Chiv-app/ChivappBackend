@@ -825,8 +825,18 @@ ASSISTANT_ENSEMBLE_DEFAULT_STATEMENTS = [
     "ALTER TABLE booking_link ADD COLUMN IF NOT EXISTS current_step INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE booking_link ADD COLUMN IF NOT EXISTS max_step_reached INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE booking_link ADD COLUMN IF NOT EXISTS draft_data JSONB NOT NULL DEFAULT '{}'::jsonb",
+    "ALTER TABLE assistant_platform_settings ADD COLUMN IF NOT EXISTS monthly_sim_calls_per_musician INTEGER NOT NULL DEFAULT 60",
+    "ALTER TABLE assistant_platform_settings ADD COLUMN IF NOT EXISTS max_messages_per_contact_per_hour INTEGER NOT NULL DEFAULT 20",
+    "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS ai_calls_limit_override INTEGER",
+    "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS audio_limit_override INTEGER",
+    "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS sim_calls_limit_override INTEGER",
+    "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS admin_paused BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS admin_pause_reason VARCHAR(255)",
 ]
 MIGRATION_STATEMENTS += ASSISTANT_ENSEMBLE_DEFAULT_STATEMENTS
+MIGRATION_STATEMENTS += [
+    "ALTER TABLE musician_whatsapp_channel ALTER COLUMN ignore_ensemble_members SET DEFAULT true",
+]
 
 
 _STARTUP_SEED_ADVISORY_LOCK_KEY = 984512301

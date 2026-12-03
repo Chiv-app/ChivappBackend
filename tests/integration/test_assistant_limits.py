@@ -77,10 +77,20 @@ def _login(client: TestClient, user: User) -> None:
     )
 
 
-def _set_limits(db: Session, *, ai: int = 300, audio: int = 60, global_daily: int = 3000) -> None:
+def _set_limits(
+    db: Session,
+    *,
+    ai: int = 300,
+    audio: int = 60,
+    sim: int = 60,
+    spam_per_hour: int = 20,
+    global_daily: int = 3000,
+) -> None:
     row = get_or_create_settings_row(db)
     row.monthly_ai_calls_per_musician = ai
     row.monthly_audio_per_musician = audio
+    row.monthly_sim_calls_per_musician = sim
+    row.max_messages_per_contact_per_hour = spam_per_hour
     row.daily_ai_calls_global = global_daily
     db.commit()
 
@@ -316,7 +326,7 @@ def test_model_call_is_refused_once_quota_is_spent(db_session, gemini_calls):
 
 def test_text_turn_keeps_answering_by_rules_when_quota_is_spent(client, db_session, gemini_calls):
     user, _profile = _musician(db_session)
-    _set_limits(db_session, ai=0)
+    _set_limits(db_session, ai=0, sim=0)
     _login(client, user)
 
     res = client.post("/api/v1/assistant/simulate", json={"message": "Hola, ¿cuánto cobran por una serenata?"})
@@ -430,14 +440,72 @@ def test_audio_payload_over_the_size_cap_is_rejected(client, db_session):
 
 def test_musician_sees_their_monthly_usage(client, db_session):
     user, _profile = _musician(db_session)
-    _set_limits(db_session, ai=50, audio=5)
+    _set_limits(db_session, ai=50, audio=5, sim=40)
     consume_ai_call(db_session, user.id, audio=True)
+    consume_ai_call(db_session, user.id, channel="simulator")
     _login(client, user)
 
     res = client.get("/api/v1/assistant/usage")
 
     assert res.status_code == 200
-    assert res.json() == {"ai_calls_used": 1, "ai_calls_limit": 50, "audio_used": 1, "audio_limit": 5}
+    assert res.json() == {
+        "ai_calls_used": 1,
+        "ai_calls_limit": 50,
+        "audio_used": 1,
+        "audio_limit": 5,
+        "sim_calls_used": 1,
+        "sim_calls_limit": 40,
+        "admin_paused": False,
+        "admin_pause_reason": None,
+    }
+
+
+def test_admin_can_list_override_and_pause_individual_musician(client, db_session):
+    admin = _user(db_session, UserRole.admin)
+    musician, _profile = _musician(db_session)
+
+    _login(client, admin)
+    listed = client.get("/api/v1/admin/assistant-musicians")
+    assert listed.status_code == 200
+    assert any(r["user_id"] == str(musician.id) for r in listed.json())
+
+    updated = client.put(
+        f"/api/v1/admin/assistant-musicians/{musician.id}",
+        json={
+            "ai_calls_limit_override": 500,
+            "sim_calls_limit_override": 120,
+            "admin_paused": True,
+            "admin_pause_reason": "Revisión de abuso",
+        },
+    )
+    assert updated.status_code == 200
+    body = updated.json()
+    assert body["ai_calls_limit"] == 500
+    assert body["sim_calls_limit"] == 120
+    assert body["admin_paused"] is True
+    assert consume_ai_call(db_session, musician.id) is False
+
+
+def test_musician_can_block_contact_from_conversation(client, db_session):
+    musician, profile = _musician(db_session)
+    _connect_channel(db_session, musician)
+    conv = AssistantConversation(
+        user_id=musician.id,
+        profile_id=profile.id,
+        channel="whatsapp",
+        client_phone="51987654321",
+        client_name="Primo Juan",
+        status="bot_active",
+    )
+    db_session.add(conv)
+    db_session.commit()
+
+    _login(client, musician)
+    res = client.post(f"/api/v1/assistant/conversations/{conv.id}/block-contact")
+    assert res.status_code == 200
+    assert res.json()["status"] == "paused_by_musician"
+    ch = db_session.query(MusicianWhatsAppChannel).filter_by(user_id=musician.id).one()
+    assert normalize_phone("51987654321") in (ch.ignored_phones or [])
 
 
 def test_admin_reads_and_updates_limits_and_musicians_cannot(client, db_session):
