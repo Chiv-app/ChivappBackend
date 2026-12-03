@@ -1152,13 +1152,13 @@ def _can_link_by_email(user: User, profile) -> bool:
 
 async def _oauth_callback(provider, request, code, state, error, db):
     if error:
-        return _frontend_redirect("/login", {"oauth_error": error})
+        return _frontend_redirect("/login", {"oauth_error": error, "oauth_provider": str(provider)})
     if not code or not state:
-        return _frontend_redirect("/login", {"oauth_error": "missing_code"})
+        return _frontend_redirect("/login", {"oauth_error": "missing_code", "oauth_provider": str(provider)})
 
     state_payload = _verified_state(request, state)
     if not state_payload:
-        return _frontend_redirect("/login", {"oauth_error": "invalid_state"})
+        return _frontend_redirect("/login", {"oauth_error": "invalid_state", "oauth_provider": str(provider)})
     intent = state_payload["intent"]
     link_user_id = state_payload.get("uid")
 
@@ -1238,7 +1238,7 @@ async def _oauth_callback(provider, request, code, state, error, db):
         if getattr(user_by_email, "is_active", True) is False:
             return _frontend_redirect("/login", {"oauth_error": "account_disabled"})
         if not _can_link_by_email(user_by_email, profile):
-            return _frontend_redirect("/login", {"oauth_error": "email_in_use"})
+            return _frontend_redirect("/login", {"oauth_error": "email_in_use", "oauth_provider": str(provider)})
         _link_oauth_account(
             db,
             user=user_by_email,

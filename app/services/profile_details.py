@@ -23,21 +23,11 @@ GroupSize = Literal["2", "3", "4-5", "6-8", "9+"]
 PROFILE_TYPES: tuple[str, ...] = ("solo", "group")
 GROUP_SIZES: tuple[str, ...] = ("2", "3", "4-5", "6-8", "9+")
 
-EventType = Literal[
-    "bodas",
-    "cumpleanos",
-    "quinceaneros",
-    "bautizos",
-    "aniversarios",
-    "infantiles",
-    "empresa",
-    "inauguraciones",
-    "restaurantes",
-]
+EventType = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=40)]
 Audience = Literal["50", "150", "300", "300+", "any"]
-Duration = Literal["1h", "2h", "3h", "4h+", "flex"]
-Include = Literal["sound", "lights", "transport", "outfit", "requests", "mc"]
-Setup = Literal["30m", "1h", "2h+"]
+Duration = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=40)]
+Include = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=40)]
+Setup = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=40)]
 TravelFee = Literal["yes", "no", "maybe"]
 Notice = Literal["0", "2d", "1w", "2w", "1m"]
 Experience = Literal["<2", "2-5", "5-10", "10+"]
@@ -58,10 +48,10 @@ class ProfileDetails(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    event_types: list[EventType] = Field(default_factory=list, max_length=9)
+    event_types: list[EventType] = Field(default_factory=list, max_length=15)
     audience: Audience | None = None
     duration: Duration | None = None
-    includes: list[Include] = Field(default_factory=list, max_length=6)
+    includes: list[Include] = Field(default_factory=list, max_length=12)
     setup: Setup | None = None
     other_cities: list[CityText] = Field(default_factory=list, max_length=10)
     travel_fee: TravelFee | None = None

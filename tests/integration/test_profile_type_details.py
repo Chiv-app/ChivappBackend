@@ -124,11 +124,12 @@ def test_a_group_saves_its_size_and_details(client: TestClient, db_session: Sess
     [
         {"profile_type": "banda"},
         {"profile_type": "group", "group_size": "7"},
-        {"details": {"event_types": ["fiesta-secreta"]}},
-        {"details": {"duration": "10h"}},
+        {"details": {"audience": "1000"}},
+        {"details": {"event_types": ["x"]}},
+        {"details": {"duration": "1"}},
         {"details": {"clave_inventada": "x"}},
         {"details": {"other_cities": ["x"]}},
-        {"details": {"event_types": ["bodas"] * 10}},
+        {"details": {"event_types": ["bodas"] * 16}},
     ],
 )
 def test_values_outside_the_allowed_lists_are_rejected(client: TestClient, db_session: Session, payload: dict):
@@ -141,6 +142,33 @@ def test_values_outside_the_allowed_lists_are_rejected(client: TestClient, db_se
     db_session.expire_all()
     stored = db_session.get(MusicianProfile, profile.id)
     assert stored.profile_type == "solo" and stored.details == {}
+
+
+def test_custom_otro_values_are_accepted_for_events_and_show(client: TestClient, db_session: Session):
+    user, profile = _musician(db_session)
+    _login(client, user)
+
+    res = _put(
+        client,
+        {
+            "details": {
+                "event_types": ["bodas", "Graduaciones"],
+                "duration": "90 minutos",
+                "includes": ["sound", "Saxofonista extra"],
+                "setup": "45 minutos",
+            },
+        },
+    )
+
+    assert res.status_code == 200, res.text
+    body = res.json()["details"]
+    assert body["event_types"] == ["bodas", "Graduaciones"]
+    assert body["duration"] == "90 minutos"
+    assert body["includes"] == ["sound", "Saxofonista extra"]
+    assert body["setup"] == "45 minutos"
+    db_session.expire_all()
+    stored = db_session.get(MusicianProfile, profile.id)
+    assert stored.details["event_types"] == ["bodas", "Graduaciones"]
 
 
 def test_details_are_replaced_as_a_whole_and_cleaned(client: TestClient, db_session: Session):
