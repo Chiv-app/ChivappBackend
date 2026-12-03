@@ -332,7 +332,7 @@ def _link_oauth_account(
     )
     if other_provider:
         raise HTTPException(
-            status.HTTP_409_CONFLICT,
+            409,
             "other_provider_already_linked",
         )
 
