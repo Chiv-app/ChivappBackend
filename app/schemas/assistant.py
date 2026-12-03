@@ -29,6 +29,27 @@ class EscalationRulesItem(BaseModel):
     unknown_question_on: bool = True
 
 
+class NegotiationRulesItem(BaseModel):
+    """Playbook de negociación escalonada y escenarios variables."""
+
+    stepped_discount: bool = True
+    offer_extra_before_discount: bool = True
+    extra_offer_text: str = Field(
+        default="1 canción especial sin costo adicional",
+        max_length=200,
+    )
+    weekday_only_discount: bool = False
+    require_same_day_booking: bool = True
+
+
+class CoverageRingItem(BaseModel):
+    """Anillo concéntrico de cobertura en el mapa (desde el punto base)."""
+
+    radius_km: float = Field(..., gt=0.0, le=500.0)
+    surcharge: float = Field(default=0.0, ge=0.0, le=10000.0)
+    label: Optional[str] = Field(default=None, max_length=120)
+
+
 class MusicianAssistantConfigUpdate(BaseModel):
     enabled: bool = True
     greeting_message: Optional[str] = Field(default=None, max_length=500)
@@ -46,6 +67,10 @@ class MusicianAssistantConfigUpdate(BaseModel):
     tone: Optional[Literal["cercano", "formal", "breve"]] = None
     voice_examples: Optional[list[str]] = Field(default=None, max_length=10)
     escalation_rules: Optional[EscalationRulesItem] = None
+    negotiation_rules: Optional[NegotiationRulesItem] = None
+    coverage_center_lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    coverage_center_lng: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    coverage_rings: Optional[list[CoverageRingItem]] = Field(default=None, max_length=10)
 
 
 class MusicianAssistantConfigOut(MusicianAssistantConfigUpdate):

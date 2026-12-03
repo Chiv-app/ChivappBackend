@@ -138,6 +138,9 @@ class MusicianProfileBase(BaseModel):
     portfolio_description: str | None = None
     location_city: str | None = None
     location_zone: str | None = None
+    coverage_center_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    coverage_center_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    coverage_rings: list[dict[str, Any]] = Field(default_factory=list)
     availability_type: AvailabilityType | None = None
     profile_image_url: str | None = None
     gallery_images: list[str] = Field(default_factory=list)
@@ -274,6 +277,9 @@ class MusicianProfileUpdate(BaseModel):
     portfolio_description: str | None = Field(default=None, max_length=5000)
     location_city: str | None = Field(default=None, max_length=120)
     location_zone: str | None = Field(default=None, max_length=120)
+    coverage_center_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    coverage_center_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    coverage_rings: list[dict[str, Any]] | None = None
     availability_type: AvailabilityType | None = None
     profile_image_url: str | None = None
     gallery_images: list[str] | None = None

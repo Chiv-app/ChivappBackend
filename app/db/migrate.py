@@ -832,6 +832,13 @@ ASSISTANT_ENSEMBLE_DEFAULT_STATEMENTS = [
     "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS sim_calls_limit_override INTEGER",
     "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS admin_paused BOOLEAN NOT NULL DEFAULT FALSE",
     "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS admin_pause_reason VARCHAR(255)",
+    "ALTER TABLE musician_assistant_config ADD COLUMN IF NOT EXISTS negotiation_rules JSONB NOT NULL DEFAULT '{}'::jsonb",
+    "ALTER TABLE musician_assistant_config ADD COLUMN IF NOT EXISTS coverage_center_lat DOUBLE PRECISION",
+    "ALTER TABLE musician_assistant_config ADD COLUMN IF NOT EXISTS coverage_center_lng DOUBLE PRECISION",
+    "ALTER TABLE musician_assistant_config ADD COLUMN IF NOT EXISTS coverage_rings JSONB NOT NULL DEFAULT '[]'::jsonb",
+    "ALTER TABLE musician_profile ADD COLUMN IF NOT EXISTS coverage_center_lat DOUBLE PRECISION",
+    "ALTER TABLE musician_profile ADD COLUMN IF NOT EXISTS coverage_center_lng DOUBLE PRECISION",
+    "ALTER TABLE musician_profile ADD COLUMN IF NOT EXISTS coverage_rings JSONB NOT NULL DEFAULT '[]'::jsonb",
 ]
 MIGRATION_STATEMENTS += ASSISTANT_ENSEMBLE_DEFAULT_STATEMENTS
 MIGRATION_STATEMENTS += [

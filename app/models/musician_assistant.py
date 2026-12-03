@@ -4,6 +4,7 @@ from datetime import datetime
 from sqlalchemy import (
     Boolean,
     Column,
+    Float,
     ForeignKey,
     Integer,
     Numeric,
@@ -61,6 +62,12 @@ class MusicianAssistantConfig(Base):
     # Cuándo el asistente deriva al músico: {"big_event_on": bool, "big_event_guests": int,
     # "special_date_on": bool, "unknown_question_on": bool}. Vacío = comportamiento de siempre.
     escalation_rules = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
+    # Playbook de negociación escalonada y escenarios variables ("Si pasa X -> Haz Y").
+    negotiation_rules = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
+    # Punto base y anillos concéntricos de cobertura en el mapa: [{"radius_km": 10, "surcharge": 0, "label": "..."}]
+    coverage_center_lat = Column(Float, nullable=True)
+    coverage_center_lng = Column(Float, nullable=True)
+    coverage_rings = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
 
     created_at = Column(UTCDateTime, default=datetime.utcnow)
     updated_at = Column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

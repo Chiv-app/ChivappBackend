@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import re
 import secrets
 import uuid
@@ -254,6 +255,16 @@ def _is_special_peru_date(target_date: date | None) -> tuple[bool, str | None]:
     return False, None
 
 
+def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Distancia geodésica en kilómetros entre dos coordenadas WGS84."""
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
 def calculate_smart_quote(
     profile: MusicianProfile,
     config: MusicianAssistantConfig,
@@ -263,9 +274,12 @@ def calculate_smart_quote(
     zone_or_city: str | None = None,
     address: str | None = None,
     distance_km: float | None = None,
+    event_lat: float | None = None,
+    event_lng: float | None = None,
     start_time: time | None = None,
     event_date: date | None = None,
     requested_discount: bool = False,
+    discount_round: int = 0,
     explicit_price: float | None = None,
 ) -> dict[str, Any]:
     """Calcula el precio inteligente según integrantes, duración, zona/distancia, hora y fechas especiales."""
@@ -386,6 +400,45 @@ def calculate_smart_quote(
                 out_of_coverage = True
                 break
 
+    # 3b. Anillos concéntricos en el mapa (si el cliente envió coordenadas GPS)
+    center_lat = (
+        config.coverage_center_lat
+        if getattr(config, "coverage_center_lat", None) is not None
+        else getattr(profile, "coverage_center_lat", None)
+    )
+    center_lng = (
+        config.coverage_center_lng
+        if getattr(config, "coverage_center_lng", None) is not None
+        else getattr(profile, "coverage_center_lng", None)
+    )
+    raw_rings = list(getattr(config, "coverage_rings", None) or []) or list(
+        getattr(profile, "coverage_rings", None) or []
+    )
+    if (
+        event_lat is not None
+        and event_lng is not None
+        and center_lat is not None
+        and center_lng is not None
+        and raw_rings
+    ):
+        dist_km = _haversine_km(float(center_lat), float(center_lng), float(event_lat), float(event_lng))
+        sorted_rings = sorted(
+            [r for r in raw_rings if isinstance(r, dict) and float(r.get("radius_km") or 0) > 0],
+            key=lambda r: float(r["radius_km"]),
+        )
+        matched_ring = next((r for r in sorted_rings if dist_km <= float(r["radius_km"])), None)
+        if matched_ring is not None:
+            zone_surcharge = round(float(matched_ring.get("surcharge") or 0.0), 2)
+            ring_label = (matched_ring.get("label") or "").strip()
+            matched_zone_label = (
+                f"{ring_label} ({dist_km:.1f} km)"
+                if ring_label
+                else f"Radio hasta {float(matched_ring['radius_km']):g} km ({dist_km:.1f} km)"
+            )
+            out_of_coverage = False
+        elif sorted_rings:
+            out_of_coverage = True
+
     # 4. Recargo nocturno / madrugada
     night_surcharge = 0.0
     night_amount_cfg = float(config.night_surcharge_amount or 0.0)
@@ -408,15 +461,44 @@ def calculate_smart_quote(
 
     gross_total = round(subtotal_before_special + special_date_surcharge, 2)
 
-    # 6. Descuento si el cliente regatea
+    # 6. Descuento si el cliente regatea (con soporte de Playbook de negociación escalonada)
     discount_applied = 0.0
+    negotiation_note: str | None = None
+    neg_rules = dict(getattr(config, "negotiation_rules", None) or {})
+    stepped_on = bool(neg_rules.get("stepped_discount"))
     if requested_discount:
         max_amt = float(config.max_discount_amount or 0.0)
         max_pct = float(config.max_discount_percent or 0.0)
         pct_amt = round(gross_total * (max_pct / 100.0), 2) if max_pct > 0 else 0.0
         candidates = [d for d in (max_amt, pct_amt) if d > 0]
-        if candidates:
-            discount_applied = min(max(candidates), max(0.0, gross_total - 10.0))
+        full_discount = min(max(candidates), max(0.0, gross_total - 10.0)) if candidates else 0.0
+
+        if stepped_on and discount_round > 0:
+            if neg_rules.get("weekday_only_discount") and event_date is not None and event_date.weekday() >= 4:
+                discount_applied = 0.0
+                negotiation_note = (
+                    "El descuento solo aplica de lunes a jueves. Mantén el precio normal y resalta el valor del show."
+                )
+            elif discount_round == 1:
+                discount_applied = 0.0
+                extra_txt = (neg_rules.get("extra_offer_text") or "1 canción especial sin costo adicional").strip()
+                if neg_rules.get("offer_extra_before_discount", True):
+                    negotiation_note = (
+                        f"Primera solicitud de rebaja: NO bajes el precio todavía. Defiende la calidad del show y ofrece «{extra_txt}»."
+                    )
+                else:
+                    negotiation_note = "Primera solicitud de rebaja: defiende el valor del show antes de ofrecer descuento."
+            elif discount_round == 2:
+                discount_applied = round(full_discount * 0.5, 2)
+                cond = " si confirma y reserva hoy" if neg_rules.get("require_same_day_booking", True) else ""
+                negotiation_note = (
+                    f"Segunda insistencia: ofrece este descuento intermedio (-S/ {discount_applied:.2f}){cond}."
+                )
+            else:
+                discount_applied = full_discount
+                negotiation_note = "Último margen disponible: este es el precio final mínimo del músico."
+        else:
+            discount_applied = full_discount
 
     final_price = round(max(10.0, gross_total - discount_applied), 2)
     if explicit_price is not None and explicit_price >= 10.0:
@@ -446,6 +528,7 @@ def calculate_smart_quote(
         "special_date_surcharge": special_date_surcharge,
         "special_date_label": special_label,
         "discount_applied": discount_applied,
+        "negotiation_note": negotiation_note,
         "final_price": final_price,
         "out_of_coverage": out_of_coverage,
         "summary": " | ".join(parts) + f" → Total: S/ {final_price:.2f}",

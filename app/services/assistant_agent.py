@@ -370,6 +370,7 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
             note = "No hay un paquete más económico; se aplicó el descuento máximo del músico."
     if args.get("wants_discount"):
         state["requested_discount"] = True
+        state["discount_round"] = int(state.get("discount_round") or 0) + 1
 
     ev_date = _parse_date(state.get("event_date"))
     start = _parse_time(state.get("start_time"))
@@ -380,9 +381,12 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
         duration_hours=state.get("duration_hours"),
         zone_or_city=state.get("location_city"),
         address=state.get("location_address"),
+        event_lat=state.get("event_lat"),
+        event_lng=state.get("event_lng"),
         start_time=start,
         event_date=ev_date,
         requested_discount=bool(state.get("requested_discount")),
+        discount_round=int(state.get("discount_round") or 0),
     )
     state["calculated_price"] = quote["final_price"]
     state["quote_summary"] = quote["summary"]
@@ -394,6 +398,8 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
         "fuera_de_cobertura": bool(quote.get("out_of_coverage")),
         "descuento_aplicado": quote.get("discount_applied") or 0,
     }
+    if quote.get("negotiation_note"):
+        note = f"{note} {quote['negotiation_note']}".strip() if note else quote["negotiation_note"]
     if note:
         result["nota"] = note
     if quote.get("out_of_coverage"):

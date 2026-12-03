@@ -25,7 +25,9 @@ from app.models.musician_assistant import (
 from app.models.musician_profile import MusicianProfile
 from app.models.user import User, UserRole
 from app.schemas.assistant import (
+    CoverageRingItem,
     EscalationRulesItem,
+    NegotiationRulesItem,
     AssistantChatTurnOut,
     AssistantChatTurnRequest,
     AssistantConversationOut,
@@ -135,6 +137,22 @@ def _serialize_config_out(
         tone=config.tone or "cercano",
         voice_examples=[str(e) for e in (config.voice_examples or [])],
         escalation_rules=EscalationRulesItem(**get_escalation_rules(config)),
+        negotiation_rules=NegotiationRulesItem(**dict(config.negotiation_rules or {})),
+        coverage_center_lat=(
+            config.coverage_center_lat
+            if config.coverage_center_lat is not None
+            else profile.coverage_center_lat
+        ),
+        coverage_center_lng=(
+            config.coverage_center_lng
+            if config.coverage_center_lng is not None
+            else profile.coverage_center_lng
+        ),
+        coverage_rings=[
+            CoverageRingItem(**r)
+            for r in (list(config.coverage_rings or []) or list(profile.coverage_rings or []))
+            if isinstance(r, dict) and r.get("radius_km")
+        ],
     )
 
 
@@ -208,6 +226,20 @@ def update_assistant_config(
         config.voice_examples = [e.strip()[:300] for e in payload.voice_examples if e and e.strip()][:10]
     if payload.escalation_rules is not None:
         config.escalation_rules = payload.escalation_rules.model_dump()
+    if payload.negotiation_rules is not None:
+        config.negotiation_rules = payload.negotiation_rules.model_dump()
+    if payload.coverage_center_lat is not None and payload.coverage_center_lng is not None:
+        config.coverage_center_lat = payload.coverage_center_lat
+        config.coverage_center_lng = payload.coverage_center_lng
+        profile.coverage_center_lat = payload.coverage_center_lat
+        profile.coverage_center_lng = payload.coverage_center_lng
+    if payload.coverage_rings is not None:
+        sorted_rings = sorted(
+            [r.model_dump() for r in payload.coverage_rings],
+            key=lambda item: float(item["radius_km"]),
+        )
+        config.coverage_rings = sorted_rings
+        profile.coverage_rings = sorted_rings
 
     record_version(db, profile, config)
     db.commit()

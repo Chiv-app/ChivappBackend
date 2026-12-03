@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, Column, Enum, ForeignKey, Index, Integer, Numeric, String, Text, Boolean, text
+from sqlalchemy import CheckConstraint, Column, Enum, Float, ForeignKey, Index, Integer, Numeric, String, Text, Boolean, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import relationship
 
@@ -66,6 +66,9 @@ class MusicianProfile(Base):
 
     location_city = Column(String)
     location_zone = Column(String)
+    coverage_center_lat = Column(Float, nullable=True)
+    coverage_center_lng = Column(Float, nullable=True)
+    coverage_rings = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
 
     availability_type = Column(
         Enum(AvailabilityType),
