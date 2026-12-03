@@ -86,10 +86,30 @@ NON_DEMOTING_FIELDS = {
 SELF_SERVICE_FIELDS = frozenset({"profile_type", "group_size", "details"})
 
 
-def demote_published_profile_if_changed(profile, updates: dict) -> bool:
-    """Applies updates to the profile without demoting published profiles to manual review."""
+# Campos sensibles de identidad: modificarlos en un perfil publicado lo devuelve a revisión manual.
+SENSITIVE_IDENTITY_FIELDS = frozenset({"id_document_url"})
+
+
+def demote_published_profile_if_changed(
+    profile,
+    updates: dict,
+    *,
+    fullname_changed: bool = False,
+) -> bool:
+    """Aplica updates al perfil. En perfiles publicados, solo cambiar DNI o nombre legal lo devuelve a revisión."""
+    from datetime import datetime
+
+    sensitive_changed = fullname_changed
     for field, value in updates.items():
+        if field in SENSITIVE_IDENTITY_FIELDS and not _profile_values_equal(getattr(profile, field, None), value):
+            sensitive_changed = True
         setattr(profile, field, value)
+
+    if profile.status == ProfileStatus.published and sensitive_changed:
+        profile.status = ProfileStatus.pending_review
+        profile.submitted_at = datetime.utcnow()
+        profile.rejection_reason = None
+        return True
     return False
 
 
@@ -99,55 +119,10 @@ def demote_published_profile(profile) -> bool:
 
 
 def auto_verify_musician_profile_if_complete(db: Session, profile: MusicianProfile) -> bool:
-    """Si el perfil de músico tiene todos sus campos obligatorios completos, lo publica y verifica automáticamente."""
-    from datetime import datetime
-    from app.services.contract_pdf import (
-        DEFAULT_CONTRACT_TEMPLATE_TITLE,
-        build_default_contract_template_body,
-        contract_html_text_length,
-    )
-    from app.services.profile_validation import validate_musician_profile
-    from app.services.uniqueness import next_available_handle
+    """La publicación de perfiles de músico requiere revisión manual del administrador.
 
-    if getattr(profile, "is_ensemble_only", False):
-        return False
-
-    user = getattr(profile, "user", None) or db.get(User, profile.user_id)
-    if user and not (user.username or "").strip() and (profile.stage_name or "").strip():
-        user.username = profile.slug or next_available_handle(
-            db,
-            profile.stage_name,
-            exclude_user_id=user.id,
-            exclude_profile_id=profile.id,
-        )
-
-    if not (profile.contract_template_body or "").strip():
-        profile.contract_template_title = profile.contract_template_title or DEFAULT_CONTRACT_TEMPLATE_TITLE
-        profile.contract_template_body = build_default_contract_template_body()
-
-    validation = validate_musician_profile(db, profile)
-    if validation.can_submit:
-        was_never_published = (
-            profile.published_at is None
-            and profile.status != ProfileStatus.published
-        )
-        now = datetime.utcnow()
-        profile.status = ProfileStatus.published
-        profile.submitted_at = profile.submitted_at or now
-        profile.published_at = profile.published_at or now
-        profile.rejection_reason = None
-        if user is not None:
-            user.is_verified = True
-            if was_never_published and profile.id is not None:
-                from app.services.booking_notifications import notify_profile_approved
-
-                notify_profile_approved(
-                    db,
-                    user=user,
-                    profile_role="musician",
-                    profile_id=str(profile.id),
-                )
-        return True
+    Conservada como firma compatible; ya no autopublica ni sobrescribe estados de moderación.
+    """
     return False
 
 

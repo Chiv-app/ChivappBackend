@@ -16,6 +16,7 @@ from app.services.profile_visibility import (
 
 
 MISSING_FIELD_LABELS: dict[str, str] = {
+    "email_verified": "verificación de correo electrónico",
     "username": "nombre de usuario",
     "fullname": "nombre completo",
     "stage_name": "nombre artístico",
@@ -115,6 +116,8 @@ def validate_musician_profile(db: Session, profile: MusicianProfile) -> ProfileV
 
     identity_missing: list[str] = []
     user = getattr(profile, "user", None)
+    if not user or (not getattr(user, "email_verified_at", None) and not bool(user.is_verified)):
+        identity_missing.append("email_verified")
     if not user or not (user.username or "").strip():
         identity_missing.append("username")
     if not user or not (user.fullname or "").strip():

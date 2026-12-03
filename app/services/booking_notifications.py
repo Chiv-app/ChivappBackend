@@ -983,15 +983,147 @@ def notify_profile_needs_resubmit(
     user: User,
     profile_role: str,
     profile_id: str,
+    reason: str | None = None,
 ) -> None:
+    role_label = "músico" if profile_role == "musician" else "contratista"
+    message = (
+        f"Tu perfil requiere correcciones y una nueva revisión: {reason}"
+        if reason
+        else "Actualizaste tu perfil publicado. Vuelve a enviarlo para revisión para recuperar la verificación."
+    )
     notify_user(
         db,
         user=user,
         type="profile_needs_resubmit",
         title="Verificación pendiente otra vez",
-        message="Actualizaste tu perfil publicado. Vuelve a enviarlo para revisión para recuperar la verificación.",
-        meta={"profile_id": profile_id, "profile_role": profile_role},
+        message=message,
+        meta={
+            "profile_id": profile_id,
+            "profile_role": profile_role,
+            **({"rejection_reason": reason} if reason else {}),
+        },
     )
+    if reason:
+        try:
+            from app.core.config import settings
+            from app.services.email.defaults import APP_NAME
+            from app.services.email.service import send_templated_email
+
+            if user.email and not user.email.endswith("@guest.local"):
+                dashboard_path = (
+                    "/musician/profile" if profile_role == "musician" else "/contractor/profile"
+                )
+                action_url = f"{settings.FRONTEND_URL.rstrip('/')}{dashboard_path}"
+                send_templated_email(
+                    db,
+                    slug="profile_rejected",
+                    to=user.email,
+                    context={
+                        "user_name": user.fullname or "Usuario",
+                        "role_label": role_label.capitalize(),
+                        "reason": reason,
+                        "app_name": APP_NAME,
+                        "action_url": action_url,
+                    },
+                    user_id=user.id,
+                    meta={"profile_id": profile_id, "profile_role": profile_role, "rejection_reason": reason},
+                )
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("Error enviando correo de reenvío requerido: %s", exc)
+
+
+def notify_profile_unpublished(
+    db: Session,
+    *,
+    user: User,
+    profile_role: str,
+    profile_id: str,
+    reason: str,
+) -> None:
+    role_label = "músico" if profile_role == "musician" else "contratista"
+    notify_user(
+        db,
+        user=user,
+        type="profile_unpublished",
+        title="Perfil despublicado",
+        message=f"Tu perfil de {role_label} dejó de estar visible en el directorio. Motivo: {reason}",
+        meta={
+            "profile_id": profile_id,
+            "profile_role": profile_role,
+            "rejection_reason": reason,
+        },
+    )
+    try:
+        from app.core.config import settings
+        from app.services.email.defaults import APP_NAME
+        from app.services.email.service import send_templated_email
+
+        if user.email and not user.email.endswith("@guest.local"):
+            dashboard_path = (
+                "/musician/profile" if profile_role == "musician" else "/contractor/profile"
+            )
+            action_url = f"{settings.FRONTEND_URL.rstrip('/')}{dashboard_path}"
+            send_templated_email(
+                db,
+                slug="profile_unpublished",
+                to=user.email,
+                context={
+                    "user_name": user.fullname or "Usuario",
+                    "role_label": role_label.capitalize(),
+                    "reason": reason,
+                    "app_name": APP_NAME,
+                    "action_url": action_url,
+                },
+                user_id=user.id,
+                meta={"profile_id": profile_id, "profile_role": profile_role, "rejection_reason": reason},
+            )
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Error enviando correo de perfil despublicado: %s", exc)
+
+
+def notify_user_unverified(
+    db: Session,
+    *,
+    user: User,
+    reason: str,
+) -> None:
+    profile_role = "musician" if getattr(user, "role", None) and getattr(user.role, "value", user.role) == "musician" else "contractor"
+    notify_user(
+        db,
+        user=user,
+        type="account_unverified",
+        title="Verificación de cuenta removida",
+        message=f"Tu cuenta dejó de estar verificada y tu perfil no es visible públicamente. Motivo: {reason}",
+        meta={"profile_role": profile_role, "reason": reason},
+    )
+    try:
+        from app.core.config import settings
+        from app.services.email.defaults import APP_NAME
+        from app.services.email.service import send_templated_email
+
+        if user.email and not user.email.endswith("@guest.local"):
+            dashboard_path = (
+                "/musician/profile" if profile_role == "musician" else "/contractor/profile"
+            )
+            action_url = f"{settings.FRONTEND_URL.rstrip('/')}{dashboard_path}"
+            send_templated_email(
+                db,
+                slug="account_unverified",
+                to=user.email,
+                context={
+                    "user_name": user.fullname or "Usuario",
+                    "reason": reason,
+                    "app_name": APP_NAME,
+                    "action_url": action_url,
+                },
+                user_id=user.id,
+                meta={"profile_role": profile_role, "reason": reason},
+            )
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Error enviando correo de cuenta desverificada: %s", exc)
 
 
 def notify_complaint_opened(db: Session, musician_user: User, booking_id: str) -> None:

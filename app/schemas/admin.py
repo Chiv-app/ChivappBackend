@@ -64,6 +64,7 @@ class AdminUserOut(BaseModel):
 class AdminUserUpdate(BaseModel):
     is_verified: bool | None = None
     is_active: bool | None = None
+    reason: str | None = Field(default=None, max_length=1000)
 
 
 class AdminActivityItem(BaseModel):

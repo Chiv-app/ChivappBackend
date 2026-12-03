@@ -62,6 +62,8 @@ from app.services.booking_notifications import (
     notify_profile_approved,
     notify_profile_needs_resubmit,
     notify_profile_rejected,
+    notify_profile_unpublished,
+    notify_user_unverified,
     notify_user,
 )
 from app.services.cancellation_policy import (
@@ -353,10 +355,22 @@ def update_user(
         raise HTTPException(400, "No se pueden desactivar cuentas admin desde aquí")
 
     before = {"is_verified": bool(user.is_verified), "is_active": bool(user.is_active)}
+    unverified_reason: str | None = None
     if payload.is_verified is not None:
+        if payload.is_verified is False and bool(user.is_verified):
+            clean_reason = (payload.reason or "").strip()
+            if len(clean_reason) < 5:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Debes indicar un motivo (mínimo 5 caracteres) para desverificar esta cuenta.",
+                )
+            unverified_reason = clean_reason
         user.is_verified = payload.is_verified
     if payload.is_active is not None:
         user.is_active = payload.is_active
+
+    if unverified_reason:
+        notify_user_unverified(db, user=user, reason=unverified_reason)
 
     record_admin_audit(
         db,
@@ -365,7 +379,11 @@ def update_user(
         target_type="user",
         target_id=str(user.id),
         before_state=before,
-        after_state={"is_verified": bool(user.is_verified), "is_active": bool(user.is_active)},
+        after_state={
+            "is_verified": bool(user.is_verified),
+            "is_active": bool(user.is_active),
+            **({"reason": unverified_reason} if unverified_reason else {}),
+        },
     )
     db.commit()
     db.refresh(user)
@@ -570,9 +588,16 @@ def reject_musician_profile(
     }:
         raise HTTPException(status_code=400, detail="El perfil no puede rechazarse en este estado")
 
+    clean_reason = (payload.rejection_reason or "").strip()
+    if len(clean_reason) < 5:
+        raise HTTPException(
+            status_code=400,
+            detail="Debes indicar un motivo (mínimo 5 caracteres) para rechazar el perfil.",
+        )
+
     prev_status = profile.status.value
     profile.status = ProfileStatus.rejected
-    profile.rejection_reason = payload.rejection_reason or "Perfil rechazado por el administrador."
+    profile.rejection_reason = clean_reason
     notify_profile_rejected(
         db,
         user=profile.user,
@@ -606,23 +631,36 @@ def moderate_musician_profile(
     if not profile:
         raise HTTPException(404, "Perfil de músico no encontrado")
 
+    clean_reason = (payload.reason or "").strip()
+    if len(clean_reason) < 5:
+        raise HTTPException(
+            status_code=400,
+            detail="Debes indicar un motivo (mínimo 5 caracteres) para moderar este perfil.",
+        )
+
     prev_status = profile.status.value
     if payload.action == "unpublish":
         if profile.status != ProfileStatus.published:
             raise HTTPException(400, "Solo se pueden despublicar perfiles publicados")
         profile.status = ProfileStatus.draft
         profile.published_at = None
-        profile.rejection_reason = payload.reason
+        profile.rejection_reason = clean_reason
+        notify_profile_unpublished(
+            db,
+            user=profile.user,
+            profile_role="musician",
+            profile_id=str(profile.id),
+            reason=clean_reason,
+        )
     elif payload.action == "request_resubmit":
         profile.status = ProfileStatus.rejected
-        profile.rejection_reason = (
-            payload.reason or "Debes corregir y volver a enviar tu perfil."
-        )
+        profile.rejection_reason = clean_reason
         notify_profile_needs_resubmit(
             db,
             user=profile.user,
             profile_role="musician",
             profile_id=str(profile.id),
+            reason=clean_reason,
         )
 
     record_admin_audit(
@@ -632,7 +670,7 @@ def moderate_musician_profile(
         target_type="musician_profile",
         target_id=str(profile.id),
         before_state={"status": prev_status},
-        after_state={"status": profile.status.value, "reason": payload.reason},
+        after_state={"status": profile.status.value, "reason": clean_reason},
     )
     db.commit()
     db.refresh(profile)
@@ -703,9 +741,16 @@ def reject_contractor_profile(
     }:
         raise HTTPException(status_code=400, detail="El perfil no puede rechazarse en este estado")
 
+    clean_reason = (payload.rejection_reason or "").strip()
+    if len(clean_reason) < 5:
+        raise HTTPException(
+            status_code=400,
+            detail="Debes indicar un motivo (mínimo 5 caracteres) para rechazar el perfil.",
+        )
+
     prev_status = profile.status.value
     profile.status = ProfileStatus.rejected
-    profile.rejection_reason = payload.rejection_reason or "Perfil rechazado por el administrador."
+    profile.rejection_reason = clean_reason
     notify_profile_rejected(
         db,
         user=profile.user,
@@ -742,23 +787,36 @@ def moderate_contractor_profile(
     if not profile:
         raise HTTPException(404, "Perfil de contratista no encontrado")
 
+    clean_reason = (payload.reason or "").strip()
+    if len(clean_reason) < 5:
+        raise HTTPException(
+            status_code=400,
+            detail="Debes indicar un motivo (mínimo 5 caracteres) para moderar este perfil.",
+        )
+
     prev_status = profile.status.value
     if payload.action == "unpublish":
         if profile.status != ProfileStatus.published:
             raise HTTPException(400, "Solo se pueden despublicar perfiles publicados")
         profile.status = ProfileStatus.draft
         profile.published_at = None
-        profile.rejection_reason = payload.reason
+        profile.rejection_reason = clean_reason
+        notify_profile_unpublished(
+            db,
+            user=profile.user,
+            profile_role="contractor",
+            profile_id=str(profile.id),
+            reason=clean_reason,
+        )
     elif payload.action == "request_resubmit":
         profile.status = ProfileStatus.rejected
-        profile.rejection_reason = (
-            payload.reason or "Debes corregir y volver a enviar tu perfil."
-        )
+        profile.rejection_reason = clean_reason
         notify_profile_needs_resubmit(
             db,
             user=profile.user,
             profile_role="contractor",
             profile_id=str(profile.id),
+            reason=clean_reason,
         )
 
     record_admin_audit(
@@ -768,7 +826,7 @@ def moderate_contractor_profile(
         target_type="contractor_profile",
         target_id=str(profile.id),
         before_state={"status": prev_status},
-        after_state={"status": profile.status.value, "reason": payload.reason},
+        after_state={"status": profile.status.value, "reason": clean_reason},
     )
     db.commit()
     db.refresh(profile)

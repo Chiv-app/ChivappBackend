@@ -401,9 +401,6 @@ def get_my_musician_profile(
             detail="Solo los músicos pueden acceder a su perfil de músico",
         )
     profile = _get_musician_profile_or_404(db, current_user)
-    if profile.status != ProfileStatus.published and auto_verify_musician_profile_if_complete(db, profile):
-        db.commit()
-        db.refresh(profile)
     return _with_public_team(db, profile)
 
 
@@ -419,9 +416,6 @@ def get_my_musician_profile_status(
     if current_user.role != UserRole.musician:
         raise HTTPException(status_code=403, detail="Solo los músicos pueden acceder")
     profile = _get_musician_profile_or_404(db, current_user)
-    if profile.status != ProfileStatus.published and auto_verify_musician_profile_if_complete(db, profile):
-        db.commit()
-        db.refresh(profile)
     return _validation_out(validate_musician_profile(db, profile))
 
 
@@ -450,11 +444,16 @@ def submit_musician_profile(
         )
 
     now = datetime.utcnow()
-    profile.status = ProfileStatus.published
-    profile.submitted_at = profile.submitted_at or now
-    profile.published_at = now
+    profile.status = ProfileStatus.pending_review
+    profile.submitted_at = now
     profile.rejection_reason = None
-    current_user.is_verified = True
+    notify_profile_submitted(
+        db,
+        user=current_user,
+        profile_role="musician",
+        profile_id=str(profile.id),
+        display_name=profile.stage_name or current_user.fullname or current_user.email,
+    )
     db.commit()
     db.refresh(profile)
     return _with_public_team(db, profile)
@@ -761,6 +760,7 @@ def update_musician_profile(
             current_user.username = new_username_val
             profile.slug = new_username_val
 
+    fullname_changed = False
     if "fullname" in updates:
         raw_fullname = updates.pop("fullname")
         if raw_fullname is not None:
@@ -770,6 +770,8 @@ def update_musician_profile(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="El nombre completo debe tener al menos 2 caracteres",
                 )
+            if (current_user.fullname or "").strip() != clean_fullname:
+                fullname_changed = True
             current_user.fullname = clean_fullname
 
     if "stage_name" in updates:
@@ -820,13 +822,25 @@ def update_musician_profile(
         if f in updates and not _profile_values_equal(getattr(profile, f, None), updates[f])
     ]
 
-    demoted = demote_published_profile_if_changed(profile, updates)
+    demoted = demote_published_profile_if_changed(
+        profile,
+        updates,
+        fullname_changed=fullname_changed,
+    )
     if demoted:
         notify_profile_needs_resubmit(
             db,
             user=current_user,
             profile_role="musician",
             profile_id=str(profile.id),
+            reason="Actualizaste tu documento de identidad o nombre legal. Nuestro equipo revisará nuevamente tus datos.",
+        )
+        notify_profile_submitted(
+            db,
+            user=current_user,
+            profile_role="musician",
+            profile_id=str(profile.id),
+            display_name=profile.stage_name or current_user.fullname or current_user.email,
         )
     if changed_payout_fields:
         notify_user(
@@ -851,17 +865,18 @@ def update_musician_profile(
 
     # Documento, firma y cobro son de la persona: se copian a sus otros perfiles.
     person_updates = {k: v for k, v in updates.items() if k in PERSON_FIELDS}
-    if person_updates:
+    if person_updates or fullname_changed:
         for sibling in sibling_profiles(db, profile):
-            demote_published_profile_if_changed(sibling, person_updates)
-            auto_verify_musician_profile_if_complete(db, sibling)
+            demote_published_profile_if_changed(
+                sibling,
+                person_updates,
+                fullname_changed=fullname_changed,
+            )
 
     videos = profile.videos or []
     showreel = getattr(profile, "showreel_video_url", None)
     if showreel and showreel not in videos:
         profile.showreel_video_url = None
-
-    auto_verify_musician_profile_if_complete(db, profile)
 
     db.commit()
     db.refresh(profile)
@@ -1165,6 +1180,7 @@ def update_contractor_profile(
         elif raw_username is not None:
             current_user.username = None
 
+    fullname_changed = False
     if "fullname" in updates:
         raw_fullname = updates.pop("fullname")
         if raw_fullname is not None:
@@ -1174,6 +1190,8 @@ def update_contractor_profile(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="El nombre completo debe tener al menos 2 caracteres",
                 )
+            if (current_user.fullname or "").strip() != clean_fullname:
+                fullname_changed = True
             current_user.fullname = clean_fullname
 
     if "phone" in updates:

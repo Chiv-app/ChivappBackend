@@ -358,6 +358,82 @@ Edita y corrige tu perfil aquí:
 """.strip(),
     },
     {
+        "slug": "profile_unpublished",
+        "name": "Perfil despublicado temporalmente",
+        "description": "Se envía al usuario cuando un administrador despublica su perfil.",
+        "subject": "Tu perfil de {{role_label}} fue despublicado en {{app_name}}",
+        "available_variables": [
+            "user_name",
+            "role_label",
+            "reason",
+            "app_name",
+            "action_url",
+        ],
+        "html_body": build_email_layout(
+            category_badge="Moderación de Perfil",
+            badge_bg="#FEE2E2",
+            badge_color="#991B1B",
+            title="Tu perfil ya no es visible en el directorio",
+            greeting="Hola {{user_name}},",
+            lead_text="El equipo de {{app_name}} despublicó temporalmente tu perfil de <strong>{{role_label}}</strong> por el siguiente motivo:",
+            info_items=[
+                ("Tipo de perfil", "{{role_label}}"),
+                ("Motivo", "{{reason}}"),
+            ],
+            cta_label="Revisar y corregir mi perfil",
+            cta_url="{{action_url}}",
+            secondary_note="Realiza los ajustes necesarios y vuelve a enviar tu perfil a revisión para volver a aparecer en el directorio.",
+        ),
+        "text_body": """
+Hola {{user_name}},
+
+El equipo de {{app_name}} despublicó temporalmente tu perfil de {{role_label}}.
+
+Motivo:
+{{reason}}
+
+Revisa y corrige tu perfil aquí para volver a enviarlo a revisión:
+{{action_url}}
+""".strip(),
+    },
+    {
+        "slug": "account_unverified",
+        "name": "Verificación de cuenta removida",
+        "description": "Se envía al usuario cuando un administrador retira la verificación de su cuenta.",
+        "subject": "Actualización sobre la verificación de tu cuenta en {{app_name}}",
+        "available_variables": [
+            "user_name",
+            "reason",
+            "app_name",
+            "action_url",
+        ],
+        "html_body": build_email_layout(
+            category_badge="Verificación de Cuenta",
+            badge_bg="#FEE2E2",
+            badge_color="#991B1B",
+            title="La verificación de tu cuenta fue removida",
+            greeting="Hola {{user_name}},",
+            lead_text="El equipo de {{app_name}} retiró temporalmente la verificación de tu cuenta por el siguiente motivo:",
+            info_items=[
+                ("Motivo", "{{reason}}"),
+            ],
+            cta_label="Revisar mi perfil",
+            cta_url="{{action_url}}",
+            secondary_note="Mientras tu cuenta no esté verificada, tu perfil no será visible públicamente. Revisa tus datos o contacta a soporte si necesitas ayuda.",
+        ),
+        "text_body": """
+Hola {{user_name}},
+
+El equipo de {{app_name}} retiró temporalmente la verificación de tu cuenta.
+
+Motivo:
+{{reason}}
+
+Revisa tu perfil aquí:
+{{action_url}}
+""".strip(),
+    },
+    {
         "slug": "booking_quoted",
         "name": "Cotización recibida",
         "description": "Se envía al contratista cuando el músico responde su solicitud con una cotización.",

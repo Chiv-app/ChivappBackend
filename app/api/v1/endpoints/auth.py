@@ -322,6 +322,20 @@ def _link_oauth_account(
     if same_verified_email and user.role == UserRole.contractor:
         user.is_verified = True
 
+    other_provider = (
+        db.query(OAuthAccount)
+        .filter(
+            OAuthAccount.user_id == user.id,
+            OAuthAccount.provider != provider,
+        )
+        .first()
+    )
+    if other_provider:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "other_provider_already_linked",
+        )
+
     existing = (
         db.query(OAuthAccount)
         .filter(
