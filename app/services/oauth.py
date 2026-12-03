@@ -45,7 +45,7 @@ def _facebook_app_secret() -> str:
 
 
 def _facebook_graph_version() -> str:
-    return (settings.META_WHATSAPP_API_VERSION or "v21.0").strip()
+    return (settings.META_GRAPH_API_VERSION or "v25.0").strip()
 
 
 def oauth_configured(provider: OAuthProvider) -> bool:
