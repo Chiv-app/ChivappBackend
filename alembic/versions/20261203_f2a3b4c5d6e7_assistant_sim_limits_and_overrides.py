@@ -61,20 +61,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute("ALTER TABLE musician_whatsapp_channel DROP COLUMN IF EXISTS admin_pause_reason")
-    op.execute("ALTER TABLE musician_whatsapp_channel DROP COLUMN IF EXISTS admin_paused")
-    op.execute("ALTER TABLE musician_whatsapp_channel DROP COLUMN IF EXISTS sim_calls_limit_override")
-    op.execute("ALTER TABLE musician_whatsapp_channel DROP COLUMN IF EXISTS audio_limit_override")
-    op.execute("ALTER TABLE musician_whatsapp_channel DROP COLUMN IF EXISTS ai_calls_limit_override")
-    op.execute(
-        "ALTER TABLE musician_whatsapp_channel "
-        "ALTER COLUMN ignore_ensemble_members SET DEFAULT false"
-    )
-    op.execute(
-        "ALTER TABLE assistant_platform_settings "
-        "DROP COLUMN IF EXISTS max_messages_per_contact_per_hour"
-    )
-    op.execute(
-        "ALTER TABLE assistant_platform_settings "
-        "DROP COLUMN IF EXISTS monthly_sim_calls_per_musician"
+    raise RuntimeError(
+        "Downgrade no soportado en producción para la migración f2a3b4c5d6e7 "
+        "(evita pérdida destructiva de columnas de cupos/overrides del asistente)."
     )

@@ -171,9 +171,9 @@ def test_full_booking_flow_with_tools(client, db_session, engine):
     assert last["trace"]["engine"] == "agent"
     assert last["trace"]["tools"] == ["update_reservation", "check_availability", "quote", "create_booking_link"]
     assert last["trace"]["rounds"] == 3
-    # El turno cuenta como una respuesta del músico; las vueltas extra solo cuentan en el tope global.
+    # El turno en simulador descuenta del cupo del simulador; las vueltas extra solo cuentan en el tope global.
     usage = get_user_usage(db_session, profile.user_id)
-    assert usage.ai_calls_used == 1
+    assert usage.sim_calls_used == 1
     assert get_global_calls_today(db_session) == 3
 
 
@@ -260,6 +260,7 @@ def test_without_quota_the_rules_engine_answers_and_the_model_is_not_called(clie
     _login(client, db_session, profile)
     row = get_or_create_settings_row(db_session)
     row.monthly_ai_calls_per_musician = 0
+    row.monthly_sim_calls_per_musician = 0
     db_session.commit()
     engine.use(lambda _s, _steps: pytest.fail("no debió llamar al modelo sin cupo"))
 
