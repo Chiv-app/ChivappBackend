@@ -131,7 +131,7 @@ def test_invalid_filter_values_are_rejected(client: TestClient):
     for payload in (
         {"profile_type": "banda"},
         {"group_sizes": ["7"]},
-        {"event_types": ["fiesta-secreta"]},
+        {"event_types": ["x"]},
     ):
         res = client.post("/api/v1/musicians/search", json=payload)
         assert res.status_code == 422, payload
