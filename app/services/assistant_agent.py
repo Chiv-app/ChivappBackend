@@ -351,9 +351,30 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
     from app.services.musician_assistant import (
         _default_packages_for_profile,
         calculate_smart_quote,
+        geocode_address_google,
     )
 
     state = turn.state
+    has_rings = bool(
+        list(getattr(turn.config, "coverage_rings", None) or [])
+        or list(getattr(turn.profile, "coverage_rings", None) or [])
+    )
+    if (
+        has_rings
+        and (state.get("event_lat") is None or state.get("event_lng") is None)
+        and (state.get("location_address") or state.get("location_city"))
+    ):
+        addr_query = ", ".join(
+            p
+            for p in (
+                str(state.get("location_address") or "").strip(),
+                str(state.get("location_city") or "").strip(),
+            )
+            if p
+        )
+        geo = geocode_address_google(addr_query)
+        if geo is not None:
+            state["event_lat"], state["event_lng"] = geo
     note: str | None = None
     if args.get("wants_cheaper"):
         packages = list(turn.config.packages or []) or _default_packages_for_profile(turn.profile)

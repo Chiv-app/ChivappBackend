@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.8-flash"
     GEMINI_TRANSCRIBE_MODEL: str = "gemini-3.5-transcribe"
+    # Google Maps Platform (Geocoding API / Maps JS API)
+    GOOGLE_MAPS_API_KEY: str = ""
     # Búsqueda semántica del asistente (pgvector). Las dimensiones deben coincidir con `vector(768)` de la tabla.
     GEMINI_EMBED_MODEL: str = "gemini-embedding-001"
     ASSISTANT_EMBED_DAILY_LIMIT: int = Field(default=5000, ge=0, le=1_000_000)  # embeddings por día, toda la plataforma

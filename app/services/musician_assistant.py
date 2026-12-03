@@ -265,6 +265,33 @@ def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return 2 * r * math.asin(min(1.0, math.sqrt(a)))
 
 
+def geocode_address_google(query: str) -> tuple[float, float] | None:
+    """Geocodifica una dirección en texto usando Google Maps Geocoding API (requiere GOOGLE_MAPS_API_KEY)."""
+    api_key = (getattr(settings, "GOOGLE_MAPS_API_KEY", None) or "").strip()
+    clean = (query or "").strip()
+    if not api_key or len(clean) < 4:
+        return None
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            resp = client.get(
+                "https://maps.googleapis.com/maps/api/geocode/json",
+                params={"address": clean, "region": "pe", "language": "es", "key": api_key},
+            )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        results = data.get("results") or []
+        if not results:
+            return None
+        loc = (results[0].get("geometry") or {}).get("location") or {}
+        lat, lng = loc.get("lat"), loc.get("lng")
+        if isinstance(lat, (int, float)) and isinstance(lng, (int, float)):
+            return float(lat), float(lng)
+    except Exception:
+        logger.debug("No se pudo geocodificar dirección con Google Maps: %s", clean)
+    return None
+
+
 def calculate_smart_quote(
     profile: MusicianProfile,
     config: MusicianAssistantConfig,
@@ -924,6 +951,18 @@ def _extract_fields_heuristic(text: str, today: date | None = None) -> dict[str,
             tail = re.match(r"\s*,\s*([A-Za-zÁÉÍÓÚÑáéíóúñ ]{3,40}?)\s*(?:[,.;\n]|$)", raw[addr_match.end(1) :])
             if tail and tail.group(1).split()[0].lower() not in _NOT_A_PLACE_WORDS:
                 out["location_city"] = tail.group(1).strip().title()
+
+    # 6b. Coordenadas GPS (pin de WhatsApp o enlace de Google Maps)
+    coords_match = re.search(
+        r"(?:[?&](?:q|ll)=|@)(-?\d{1,2}\.\d{3,8})\s*,\s*(-?\d{1,3}\.\d{3,8})",
+        raw,
+    )
+    if coords_match:
+        lat_v = float(coords_match.group(1))
+        lng_v = float(coords_match.group(2))
+        if -90.0 <= lat_v <= 90.0 and -180.0 <= lng_v <= 180.0:
+            out["event_lat"] = lat_v
+            out["event_lng"] = lng_v
 
     # 7. Teléfono (Perú 9 dígitos o internacional) y DNI/RUC
     phone_match = re.search(r"(?:\+?51\s*)?(9\d{2}[\s-]?\d{3}[\s-]?\d{3})\b", raw)
@@ -2101,6 +2140,19 @@ def process_assistant_turn(
                 "booking_link": None,
             }
 
+    # Extraer coordenadas GPS de pines de WhatsApp o enlaces de Google Maps antes de ambos motores
+    _gps_match = re.search(
+        r"(?:[?&](?:q|ll)=|@)(-?\d{1,2}\.\d{3,8})\s*,\s*(-?\d{1,3}\.\d{3,8})",
+        clean_text,
+    )
+    if _gps_match:
+        _lat_v, _lng_v = float(_gps_match.group(1)), float(_gps_match.group(2))
+        if -90.0 <= _lat_v <= 90.0 and -180.0 <= _lng_v <= 180.0:
+            _ext = dict(conversation.extracted_data or {})
+            _ext["event_lat"] = _lat_v
+            _ext["event_lng"] = _lng_v
+            conversation.extracted_data = _ext
+
     agent_failed = False
     # 3b. Motor con memoria y herramientas (opcional, `ASSISTANT_ENGINE=agent`). Si no hay clave ni cupo, si falla o si
     #     la respuesta no pasa la validación, el turno lo atiende el motor por reglas de más abajo, como siempre.
@@ -2235,6 +2287,28 @@ def process_assistant_turn(
         elif float(config.max_discount_amount or 0) > 0 or float(config.max_discount_percent or 0) > 0:
             current_data["requested_discount"] = True
 
+    # 5b. Si hay anillos de cobertura configurados pero falta lat/lng, intentar geocodificar con Google Maps
+    has_rings = bool(
+        list(getattr(config, "coverage_rings", None) or [])
+        or list(getattr(profile, "coverage_rings", None) or [])
+    )
+    if (
+        has_rings
+        and (current_data.get("event_lat") is None or current_data.get("event_lng") is None)
+        and (current_data.get("location_address") or current_data.get("location_city"))
+    ):
+        addr_query = ", ".join(
+            p
+            for p in (
+                str(current_data.get("location_address") or "").strip(),
+                str(current_data.get("location_city") or "").strip(),
+            )
+            if p
+        )
+        geo = geocode_address_google(addr_query)
+        if geo is not None:
+            current_data["event_lat"], current_data["event_lng"] = geo
+
     # 6. Calcular cotización inteligente según reglas del perfil
     quote = calculate_smart_quote(
         profile,
@@ -2243,6 +2317,8 @@ def process_assistant_turn(
         duration_hours=current_data.get("duration_hours"),
         zone_or_city=current_data.get("location_city"),
         address=current_data.get("location_address"),
+        event_lat=current_data.get("event_lat"),
+        event_lng=current_data.get("event_lng"),
         start_time=st_time_obj,
         event_date=ev_date_obj,
         requested_discount=bool(current_data.get("requested_discount")),
