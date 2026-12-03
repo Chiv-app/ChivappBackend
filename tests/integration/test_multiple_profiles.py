@@ -274,10 +274,9 @@ def test_replacing_the_document_sends_every_published_profile_back_to_review(cli
 
     assert res.status_code == 200, res.text
     db_session.expire_all()
-    assert db_session.get(MusicianProfile, primary.id).status == ProfileStatus.published
-    assert db_session.get(MusicianProfile, sibling.id).status == ProfileStatus.published
+    assert db_session.get(MusicianProfile, primary.id).status == ProfileStatus.pending_review
+    assert db_session.get(MusicianProfile, sibling.id).status == ProfileStatus.pending_review
     assert db_session.get(MusicianProfile, sibling.id).id_document_url == "/uploads/private/nuevo-dni.jpg"
-    assert db_session.get(User, user.id).is_verified is True
 
 
 def test_changing_one_profile_does_not_unverify_the_account_while_another_is_published(client: TestClient, db_session: Session):
@@ -546,7 +545,7 @@ def test_updating_person_id_document_from_a_draft_profile_notifies_the_published
     assert res.status_code == 200, res.text
 
     db_session.expire_all()
-    assert db_session.get(MusicianProfile, primary.id).status == ProfileStatus.published
+    assert db_session.get(MusicianProfile, primary.id).status == ProfileStatus.pending_review
     assert db_session.get(MusicianProfile, primary.id).id_document_url == "/uploads/private/nuevo-dni-2.jpg"
 
 

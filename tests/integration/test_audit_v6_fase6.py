@@ -87,7 +87,8 @@ def test_bug5_02_admin_approve_musician_incomplete_and_complete(client, db_sessi
     assert profile.status == ProfileStatus.pending_review
     assert musician_user.is_verified is False
 
-    # 2. Completar todos los campos obligatorios (pasos 1, 2, 3 -ciudad y tarifa-, 8, 9)
+    # 2. Completar todos los campos obligatorios (pasos 1, 2, 3 -ciudad y tarifa-, 8, 9) y correo verificado
+    musician_user.email_verified_at = datetime.utcnow()
     profile.bio = (
         "Agrupación profesional de mariachi con más de diez años de trayectoria "
         "en eventos corporativos y serenatas en Lima."
