@@ -553,7 +553,7 @@ def extract_training_from_text(raw_text: str) -> dict[str, Any]:
         with httpx.Client(timeout=18.0) as client:
             resp = client.post(
                 url,
-                params={"key": api_key},
+                headers={"x-goog-api-key": api_key},
                 json={
                     "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                     "generationConfig": {
@@ -567,7 +567,10 @@ def extract_training_from_text(raw_text: str) -> dict[str, Any]:
             raw_json = body["candidates"][0]["content"]["parts"][0]["text"]
             parsed = json.loads(raw_json)
     except Exception as exc:
-        logging.getLogger(__name__).warning("extract_training_from_text fallback: %s", exc)
+        # Solo el tipo de error: el texto de la excepción de httpx puede traer la URL completa.
+        logging.getLogger(__name__).warning(
+            "extract_training_from_text fallback: %s", type(exc).__name__
+        )
         return _heuristic_extract_training(text)
 
     items: list[dict[str, str]] = []

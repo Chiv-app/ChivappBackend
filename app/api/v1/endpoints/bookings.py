@@ -3,12 +3,14 @@ from datetime import date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+logger = logging.getLogger(__name__)
+
 def get_lima_today() -> date:
     return datetime.now(ZoneInfo("America/Lima")).date()
 
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy.orm import Session, joinedload
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
+from sqlalchemy.orm import Session, joinedload, sessionmaker
 
 from app.api import deps
 from app.core.config import settings
@@ -225,24 +227,55 @@ def _notify_booking_requested(
         notify_booking_requested_contractor(db, current_user, str(booking.id))
 
 
+def _notify_booking_requested_bg(
+    bind,
+    booking_id: str,
+    musician_profile_id,
+    contractor_user_id,
+) -> None:
+    bg_session = sessionmaker(bind=bind, autocommit=False, autoflush=False)()
+    try:
+        musician = bg_session.get(MusicianProfile, musician_profile_id)
+        contractor_user = bg_session.get(User, contractor_user_id)
+        if musician:
+            musician_user = musician.user or _load_musician_user(bg_session, musician)
+            if musician_user:
+                notify_booking_created(bg_session, musician_user, booking_id)
+        if contractor_user:
+            notify_booking_requested_contractor(bg_session, contractor_user, booking_id)
+        bg_session.commit()
+    except Exception:
+        bg_session.rollback()
+        logger.exception("Error sending background notifications for booking %s", booking_id)
+    finally:
+        bg_session.close()
+
+
 @router.post("", response_model=BookingOut, status_code=201)
 @router.post("/", response_model=BookingOut, status_code=201, include_in_schema=False)
 def create_booking(
     payload: BookingCreate,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(deps.get_current_user),
     db: Session = Depends(deps.get_db),
 ):
     booking, musician = _prepare_booking(payload, current_user, db)
     db.commit()
     db.refresh(booking)
-    _notify_booking_requested(db, booking, musician, current_user)
-    db.commit()
+    background_tasks.add_task(
+        _notify_booking_requested_bg,
+        db.get_bind(),
+        str(booking.id),
+        musician.id,
+        current_user.id,
+    )
     return booking
 
 
 @router.post("/batch", response_model=list[BookingOut], status_code=201)
 def create_bookings_batch(
     payload: BookingBatchCreate,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(deps.get_current_user),
     db: Session = Depends(deps.get_db),
 ):
@@ -286,12 +319,18 @@ def create_bookings_batch(
             ) from exc
 
     db.commit()
+    bind = db.get_bind()
     created: list[Booking] = []
     for booking, musician in prepared:
         db.refresh(booking)
-        _notify_booking_requested(db, booking, musician, current_user)
+        background_tasks.add_task(
+            _notify_booking_requested_bg,
+            bind,
+            str(booking.id),
+            musician.id,
+            current_user.id,
+        )
         created.append(booking)
-    db.commit()
     return created
 
 
@@ -404,6 +443,52 @@ def _serialize_booking_clean(
         # El integrante no ve precios ni comisión: no se recalcula nada para él.
         return out
     is_requested = getattr(booking, "status", None) == BookingStatus.requested
+    is_payable_unpaid = getattr(booking, "status", None) in (
+        BookingStatus.requested,
+        BookingStatus.accepted,
+        BookingStatus.contract_pending,
+        BookingStatus.contract_signed,
+    )
+    if getattr(booking, "first_booking_promo_applied", False):
+        if is_payable_unpaid and booking.contractor_id is not None:
+            from app.services.platform_payment import (
+                compute_platform_fee_amount,
+                is_contractor_eligible_for_first_booking_promo,
+            )
+
+            still_eligible = is_contractor_eligible_for_first_booking_promo(
+                db,
+                contractor_id=booking.contractor_id,
+                exclude_booking_id=booking.id,
+            )
+            if not still_eligible:
+                pct = (
+                    requested_fee_percent
+                    if requested_fee_percent is not None
+                    else _preview_requested_fee_percent(db)
+                )
+                amt = (
+                    compute_platform_fee_amount(Decimal(str(booking.price_agreed)), pct)
+                    if booking.price_agreed is not None and not is_requested
+                    else None
+                )
+                return out.model_copy(
+                    update={
+                        "first_booking_promo_applied": False,
+                        "platform_fee_percent": pct,
+                        "platform_fee_amount": amt,
+                    }
+                )
+        return out.model_copy(
+            update={
+                "first_booking_promo_applied": True,
+                "platform_fee_percent": Decimal("0.00"),
+                "platform_fee_amount": Decimal("0.00")
+                if booking.price_agreed is not None and not is_requested
+                else None,
+            }
+        )
+
     if is_requested or out.platform_fee_percent is None:
         pct = (
             Decimal(str(booking.platform_fee_percent))
@@ -425,9 +510,42 @@ def _serialize_booking_clean(
     return out
 
 
+@router.get("/first-booking-promo")
+def get_first_booking_promo_status(
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """Indica si el contratista autenticado califica para 0% de comisión en su 1ra contrata."""
+    from app.services.platform_payment import (
+        get_cached_platform_fee_percent,
+        is_contractor_eligible_for_first_booking_promo,
+    )
+
+    normal_pct = float(get_cached_platform_fee_percent(db))
+    if current_user.role != UserRole.contractor:
+        return {"eligible": False, "normal_fee_percent": normal_pct}
+
+    contractor = (
+        db.query(ContractorProfile)
+        .filter(ContractorProfile.user_id == current_user.id)
+        .first()
+    )
+    if not contractor:
+        return {"eligible": True, "normal_fee_percent": normal_pct}
+
+    eligible = is_contractor_eligible_for_first_booking_promo(
+        db, contractor_id=contractor.id
+    )
+    return {"eligible": eligible, "normal_fee_percent": normal_pct}
+
+
 @router.get("", response_model=list[BookingOut])
 @router.get("/", response_model=list[BookingOut], include_in_schema=False)
 def list_bookings(
+    response: Response,
+    skip: int = Query(default=0, ge=0),
+    limit: int | None = Query(default=None, ge=1, le=200),
+    status_filter: BookingStatus | None = Query(default=None, alias="status"),
     current_user: User = Depends(deps.get_current_user),
     db: Session = Depends(deps.get_db),
 ):
@@ -435,13 +553,21 @@ def list_bookings(
         from app.services.booking_lifecycle import expire_stale_quote_bookings
 
         contractor = get_contractor_profile_or_400(db, current_user)
-        bookings = (
+        q = (
             db.query(Booking)
             .options(*booking_parties_load_options())
             .filter(Booking.contractor_id == contractor.id)
-            .order_by(Booking.created_at.desc())
-            .all()
         )
+        if status_filter is not None:
+            q = q.filter(Booking.status == status_filter)
+        total = q.count()
+        response.headers["X-Total-Count"] = str(total)
+        q = q.order_by(Booking.created_at.desc())
+        if skip:
+            q = q.offset(skip)
+        if limit is not None:
+            q = q.limit(limit)
+        bookings = q.all()
         expire_stale_quote_bookings(db, bookings)
         fee_pct = (
             _preview_requested_fee_percent(db)

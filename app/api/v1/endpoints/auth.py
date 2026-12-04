@@ -96,6 +96,9 @@ REGISTRATION_PROOF_COOKIE = "reg_proof"
 REGISTRATION_PROOF_TYP = "reg_proof"
 REGISTRATION_PROOF_MINUTES = 30 * 24 * 60
 OAUTH_STATE_COOKIE = "oauth_state"
+REFRESH_TOKEN_COOKIE = "refresh_token"
+REFRESH_TOKEN_TYP = "refresh_token"
+REFRESH_TOKEN_MINUTES = 14 * 24 * 60
 
 
 def _is_secure_cookie() -> bool:
@@ -152,9 +155,35 @@ def _set_auth_cookie(response: Response, token: str) -> None:
     )
 
 
+def _set_refresh_cookie(response: Response, user: User) -> None:
+    token = create_signed_state(
+        REFRESH_TOKEN_TYP,
+        {"sub": str(user.id), "ver": int(user.token_version or 0)},
+        minutes=REFRESH_TOKEN_MINUTES,
+    )
+    response.set_cookie(
+        key=REFRESH_TOKEN_COOKIE,
+        value=token,
+        httponly=True,
+        secure=_is_secure_cookie(),
+        samesite="lax",
+        path="/",
+        domain=_get_cookie_domain(),
+        max_age=REFRESH_TOKEN_MINUTES * 60,
+    )
+
+
 def _clear_auth_cookie(response: Response) -> None:
     response.delete_cookie(
         key="access_token",
+        httponly=True,
+        secure=_is_secure_cookie(),
+        samesite="lax",
+        path="/",
+        domain=_get_cookie_domain(),
+    )
+    response.delete_cookie(
+        key=REFRESH_TOKEN_COOKIE,
         httponly=True,
         secure=_is_secure_cookie(),
         samesite="lax",
@@ -245,6 +274,7 @@ def _issue_login(response: Response, user: User) -> str:
     user.last_login_at = datetime.utcnow()
     token = create_access_token(subject=str(user.id), role=user.role.value, version=user.token_version or 0)
     _set_auth_cookie(response, token)
+    _set_refresh_cookie(response, user)
     _clear_oauth_pending_cookie(response)
     return token
 
@@ -942,6 +972,35 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
     return {"message": "Sesión iniciada"}
 
 
+@router.post("/refresh")
+def refresh_session(
+    request: Request,
+    response: Response,
+    db: Session = Depends(deps.get_db),
+):
+    """Renueva silenciosamente la cookie de acceso usando el refresh_token HttpOnly."""
+    raw = request.cookies.get(REFRESH_TOKEN_COOKIE)
+    payload = decode_signed_state(raw, REFRESH_TOKEN_TYP) if raw else None
+    if not payload or not payload.get("sub"):
+        _clear_auth_cookie(response)
+        raise HTTPException(status_code=401, detail="Sesión expirada. Inicia sesión nuevamente.")
+    try:
+        user_id = UUID(str(payload["sub"]))
+    except (ValueError, TypeError):
+        _clear_auth_cookie(response)
+        raise HTTPException(status_code=401, detail="Sesión inválida.")
+    user = db.get(User, user_id)
+    if not user or not user.is_active:
+        _clear_auth_cookie(response)
+        raise HTTPException(status_code=401, detail="Sesión expirada.")
+    if int(payload.get("ver", -1)) != int(user.token_version or 0):
+        _clear_auth_cookie(response)
+        raise HTTPException(status_code=401, detail="Sesión revocada.")
+    _issue_login(response, user)
+    db.commit()
+    return {"message": "Sesión renovada"}
+
+
 @router.post("/logout")
 def logout(
     request: Request,
@@ -953,10 +1012,6 @@ def logout(
         decoded = decode_access_token(token)
         if decoded and decoded.get("jti"):
             revoke_token_jti(str(decoded["jti"]))
-    user = _optional_user(request, db)
-    if user is not None:
-        _revoke_sessions(user)
-        db.commit()
     _clear_auth_cookie(response)
     _clear_oauth_pending_cookie(response)
     return {"message": "Logout exitoso"}

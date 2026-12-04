@@ -352,6 +352,7 @@ MIGRATION_STATEMENTS = [
     "ALTER TABLE platform_payment_settings ALTER COLUMN platform_fee_percent SET DEFAULT 2",
     "ALTER TABLE booking ADD COLUMN IF NOT EXISTS platform_fee_percent NUMERIC",
     "ALTER TABLE booking ADD COLUMN IF NOT EXISTS platform_fee_amount NUMERIC",
+    "ALTER TABLE booking ADD COLUMN IF NOT EXISTS first_booking_promo_applied BOOLEAN NOT NULL DEFAULT false",
     "ALTER TABLE booking_complaint ADD COLUMN IF NOT EXISTS refund_status VARCHAR NOT NULL DEFAULT 'none'",
     "ALTER TABLE booking_complaint ADD COLUMN IF NOT EXISTS refund_evidence_url VARCHAR",
     "ALTER TABLE booking_complaint ADD COLUMN IF NOT EXISTS refund_sent_at TIMESTAMP",
@@ -844,6 +845,18 @@ MIGRATION_STATEMENTS += ASSISTANT_ENSEMBLE_DEFAULT_STATEMENTS
 MIGRATION_STATEMENTS += [
     "ALTER TABLE musician_whatsapp_channel ALTER COLUMN ignore_ensemble_members SET DEFAULT true",
 ]
+
+PERFORMANCE_INDEX_STATEMENTS = [
+    "CREATE INDEX IF NOT EXISTS ix_notification_user_created ON notification (user_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_notification_user_unread ON notification (user_id) WHERE is_read = false",
+    "CREATE INDEX IF NOT EXISTS ix_booking_contractor_created ON booking (contractor_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_booking_musician_event_date ON booking (musician_id, event_date)",
+    "CREATE INDEX IF NOT EXISTS ix_booking_status ON booking (status)",
+    "CREATE INDEX IF NOT EXISTS ix_payment_booking_created ON payment (booking_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_musician_media_musician_type_order ON musician_media (musician_id, type, order_index)",
+    "CREATE INDEX IF NOT EXISTS ix_musician_profile_listed_sort ON musician_profile (status, rating_avg DESC NULLS LAST, created_at DESC)",
+]
+MIGRATION_STATEMENTS += PERFORMANCE_INDEX_STATEMENTS
 
 
 _STARTUP_SEED_ADVISORY_LOCK_KEY = 984512301

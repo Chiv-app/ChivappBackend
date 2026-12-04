@@ -451,6 +451,7 @@ class BookingOut(BaseModel):
     price_agreed: Decimal | None
     platform_fee_percent: Decimal | None = None
     platform_fee_amount: Decimal | None = None
+    first_booking_promo_applied: bool = False
     musician_quote_notes: str | None = None
     quoted_at: datetime | None = None
     rejection_reason: str | None = None

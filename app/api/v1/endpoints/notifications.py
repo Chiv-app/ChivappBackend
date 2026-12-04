@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+import hashlib
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.api import deps
@@ -12,6 +13,7 @@ router = APIRouter(prefix="/notifications", tags=["Notifications"])
 
 @router.get("/me", response_model=list[NotificationOut])
 def list_my_notifications(
+    request: Request,
     response: Response,
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=200),
@@ -35,6 +37,22 @@ def list_my_notifications(
         .limit(limit)
         .all()
     )
+    latest_marker = (
+        f"{notifs[0].id}:{notifs[0].created_at.isoformat() if notifs[0].created_at else ''}"
+        if notifs
+        else "empty"
+    )
+    etag_raw = f"{current_user.id}:{unread_count}:{len(notifs)}:{latest_marker}:{skip}:{limit}"
+    etag = f'W/"{hashlib.sha256(etag_raw.encode("utf-8")).hexdigest()[:16]}"'
+    response.headers["ETag"] = etag
+    if request.headers.get("if-none-match") == etag:
+        return Response(
+            status_code=304,
+            headers={
+                "ETag": etag,
+                "X-Unread-Count": str(int(unread_count or 0)),
+            },
+        )
     return notifs
 
 

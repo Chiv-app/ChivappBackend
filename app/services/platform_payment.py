@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import time
 from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
 
+from sqlalchemy import and_, exists, func, or_
 from sqlalchemy.orm import Session
 
 from app.models.booking import Booking, BookingStatus
@@ -58,6 +60,86 @@ def get_or_create_platform_payment_settings(db: Session) -> PlatformPaymentSetti
     return row
 
 
+def is_contractor_eligible_for_first_booking_promo(
+    db: Session,
+    *,
+    contractor_id: Any | None = None,
+    email: str | None = None,
+    exclude_booking_id: Any | None = None,
+) -> bool:
+    """Devuelve True si el contratista aún no consumió su 1ra contrata sin comisión.
+
+    Reglas:
+    - Cotizaciones pendientes (requested, quoted), rechazadas, expiradas o contratas
+      directas externas (sin pago en plataforma) NO consumen el beneficio.
+    - Si un músico canceló la primera reserva (cancelled_by == 'musician'), el contratista
+      conserva el beneficio.
+    - Un invitado en /pay/[token] cuyo correo aún no tiene cuenta es elegible.
+    """
+    from app.models.contractor_profile import ContractorProfile
+    from app.models.payment import Payment, PaymentStatus
+    from app.models.user import User
+
+    resolved_contractor_id = contractor_id
+    if resolved_contractor_id is None and email:
+        normalized = email.strip().lower()
+        if not normalized:
+            return True
+        user_row = db.query(User.id).filter(func.lower(User.email) == normalized).first()
+        if not user_row:
+            return True
+        profile_row = (
+            db.query(ContractorProfile.id)
+            .filter(ContractorProfile.user_id == user_row[0])
+            .first()
+        )
+        if not profile_row:
+            return True
+        resolved_contractor_id = profile_row[0]
+
+    if resolved_contractor_id is None:
+        return False
+
+    has_paid_payment = exists().where(
+        and_(
+            Payment.booking_id == Booking.id,
+            Payment.status.in_((PaymentStatus.retained, PaymentStatus.released)),
+        )
+    )
+    is_platform_booking = or_(
+        Booking.first_booking_promo_applied.is_(True),
+        Booking.platform_fee_amount > 0,
+        Booking.platform_fee_percent > 0,
+        has_paid_payment,
+    )
+    consumed_statuses = (
+        BookingStatus.payment_retained,
+        BookingStatus.change_pending,
+        BookingStatus.in_progress,
+        BookingStatus.payment_released,
+        BookingStatus.completed,
+    )
+    not_musician_cancelled = ~(
+        and_(
+            Booking.status == BookingStatus.cancelled,
+            Booking.cancelled_by == "musician",
+        )
+    )
+
+    query = db.query(Booking.id).filter(
+        Booking.contractor_id == resolved_contractor_id,
+        is_platform_booking,
+        or_(
+            Booking.status.in_(consumed_statuses),
+            and_(has_paid_payment, not_musician_cancelled),
+        ),
+    )
+    if exclude_booking_id is not None:
+        query = query.filter(Booking.id != exclude_booking_id)
+
+    return query.first() is None
+
+
 def compute_platform_fee_amount(price: Decimal, percent: Decimal) -> Decimal:
     if price <= 0 or percent < 0:
         return Decimal("0.00")
@@ -73,10 +155,32 @@ def sync_booking_platform_fee(
 ) -> None:
     """Keep booking fee snapshot in sync with price_agreed.
 
-    When use_current_settings is True, refresh percent from admin settings
-    (new quotes / price writes). Otherwise keep the stored percent and only
-    recompute the absolute amount (e.g. after accepting a pending price change).
+    When use_current_settings is True, check 1st-booking 0% promo eligibility and
+    otherwise refresh percent from admin settings (new quotes / price writes).
+    Otherwise keep the stored promo/percent snapshot and only recompute the amount.
     """
+    if use_current_settings and db is not None and booking.contractor_id is not None:
+        eligible = is_contractor_eligible_for_first_booking_promo(
+            db,
+            contractor_id=booking.contractor_id,
+            exclude_booking_id=booking.id,
+        )
+        if eligible:
+            booking.first_booking_promo_applied = True
+            booking.platform_fee_percent = Decimal("0.00")
+            booking.platform_fee_amount = (
+                Decimal("0.00") if booking.price_agreed is not None else None
+            )
+            return
+        booking.first_booking_promo_applied = False
+
+    if getattr(booking, "first_booking_promo_applied", False):
+        booking.platform_fee_percent = Decimal("0.00")
+        booking.platform_fee_amount = (
+            Decimal("0.00") if booking.price_agreed is not None else None
+        )
+        return
+
     if use_current_settings or booking.platform_fee_percent is None:
         if db is None:
             if booking.platform_fee_percent is None:
@@ -140,6 +244,8 @@ def compute_gateway_fee_estimated(price: Decimal, fee_percent: Decimal) -> Decim
 def platform_commission_amount(booking: Booking) -> Decimal | None:
     if booking.price_agreed is None:
         return None
+    if getattr(booking, "first_booking_promo_applied", False):
+        return Decimal("0.00")
     return compute_platform_commission_amount(
         Decimal(str(booking.price_agreed)),
         Decimal(str(booking.platform_fee_percent or 0)),
@@ -149,6 +255,8 @@ def platform_commission_amount(booking: Booking) -> Decimal | None:
 def gateway_fee_estimated(booking: Booking) -> Decimal | None:
     if booking.price_agreed is None:
         return None
+    if getattr(booking, "first_booking_promo_applied", False):
+        return Decimal("0.00")
     return compute_gateway_fee_estimated(
         Decimal(str(booking.price_agreed)),
         Decimal(str(booking.platform_fee_percent or 0)),
@@ -157,6 +265,10 @@ def gateway_fee_estimated(booking: Booking) -> Decimal | None:
 def contractor_payable_total(booking: Booking) -> Decimal | None:
     if booking.price_agreed is None:
         return None
+    if getattr(booking, "first_booking_promo_applied", False):
+        return Decimal(str(booking.price_agreed)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
     return compute_contractor_payable_total(
         Decimal(str(booking.price_agreed)), 
         Decimal(str(booking.platform_fee_percent or 0))

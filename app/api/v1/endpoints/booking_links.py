@@ -1,9 +1,10 @@
 import secrets
 from datetime import date, datetime, timedelta
+from typing import Optional
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Response, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, Request
 from app.api.v1.endpoints.auth import (
     _issue_login,
     generate_and_send_login_otp,
@@ -207,7 +208,9 @@ def get_my_booking_links(
 @router.get("/{token}", response_model=BookingLinkPublicOut)
 def get_booking_link(
     token: str,
-    db: Session = Depends(deps.get_db)
+    email: Optional[str] = Query(default=None),
+    db: Session = Depends(deps.get_db),
+    current_user: Optional[User] = Depends(deps.get_current_user_optional),
 ):
     """
     Public endpoint for a client to load the payment link details.
@@ -312,17 +315,61 @@ def get_booking_link(
         for r in reviews_query
     ]
         
-    # Calculate platform fee for public display (0 if direct mode)
+    # Calculate platform fee for public display (0 if direct mode or 1st-booking promo)
+    from app.services.platform_payment import is_contractor_eligible_for_first_booking_promo
+
     is_direct_mode = (link.draft_data or {}).get("payment_mode") == "direct"
+    first_booking_promo_eligible = False
+    normal_fee_amount: float | None = None
     if is_direct_mode:
         fee_percent_val = 0.0
         fee_amount = 0.0
         total_payable = float(link.price)
     else:
         settings_obj = get_or_create_platform_payment_settings(db)
-        fee_percent_val = float(settings_obj.platform_fee_percent)
-        fee_amount = compute_platform_fee_amount(link.price, settings_obj.platform_fee_percent)
-        total_payable = compute_contractor_payable_total(link.price, settings_obj.platform_fee_percent)
+        normal_fee_decimal = compute_platform_fee_amount(
+            link.price, settings_obj.platform_fee_percent
+        )
+        normal_fee_amount = float(normal_fee_decimal)
+
+        resolved_contractor_id = None
+        if current_user is not None and current_user.role == UserRole.contractor:
+            cp = (
+                db.query(ContractorProfile.id)
+                .filter(ContractorProfile.user_id == current_user.id)
+                .first()
+            )
+            if cp:
+                resolved_contractor_id = cp[0]
+
+        lookup_email = (
+            (email or "").strip()
+            or (current_user.email if current_user is not None else "")
+            or (link.client_email or "").strip()
+            or None
+        )
+        if resolved_contractor_id is not None or lookup_email:
+            first_booking_promo_eligible = is_contractor_eligible_for_first_booking_promo(
+                db,
+                contractor_id=resolved_contractor_id,
+                email=None if resolved_contractor_id is not None else lookup_email,
+                exclude_booking_id=link.booking_id,
+            )
+        else:
+            # Visitante nuevo sin correo ingresado aún: se muestra el beneficio de 1ra contrata
+            # y se revalida al ingresar el correo o confirmar el checkout.
+            first_booking_promo_eligible = True
+
+        if first_booking_promo_eligible:
+            fee_percent_val = 0.0
+            fee_amount = 0.0
+            total_payable = float(link.price)
+        else:
+            fee_percent_val = float(settings_obj.platform_fee_percent)
+            fee_amount = normal_fee_decimal
+            total_payable = compute_contractor_payable_total(
+                link.price, settings_obj.platform_fee_percent
+            )
 
     from app.services.contract_pdf import (
         DEFAULT_CONTRACT_TEMPLATE_BODY,
@@ -343,6 +390,8 @@ def get_booking_link(
         price=float(link.price),
         fee_percent=fee_percent_val,
         fee_amount=float(fee_amount),
+        normal_fee_amount=normal_fee_amount,
+        first_booking_promo_eligible=first_booking_promo_eligible,
         total_payable=float(total_payable),
         event_date=link.event_date,
         start_time=link.start_time,
@@ -852,6 +901,7 @@ def checkout_booking_link(
         )
         db.add(booking)
     if is_direct_mode:
+        booking.first_booking_promo_applied = False
         booking.platform_fee_percent = Decimal("0.00")
         booking.platform_fee_amount = Decimal("0.00")
     else:

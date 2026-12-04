@@ -119,6 +119,8 @@ class BookingLinkPublicOut(BaseModel):
     price: float
     fee_percent: Optional[float] = 0.0
     fee_amount: Optional[float] = 0.0
+    normal_fee_amount: Optional[float] = None
+    first_booking_promo_eligible: bool = False
     total_payable: Optional[float] = 0.0
     event_date: Optional[date] = None
     start_time: Optional[time] = None

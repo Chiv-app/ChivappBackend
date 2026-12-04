@@ -153,9 +153,17 @@ def _published_musician_query(db: Session):
     )
 
 
-def _to_musician_list_out(db: Session, profile: MusicianProfile) -> MusicianProfileListOut:
+def _to_musician_list_out(
+    db: Session,
+    profile: MusicianProfile,
+    *,
+    preloaded_images: list[str] | None = None,
+) -> MusicianProfileListOut:
     repertoire = repertoire_from_profile(profile)
-    gallery = _musician_gallery_images(db, profile)
+    if preloaded_images is not None:
+        gallery = list(preloaded_images) if preloaded_images else list(profile.gallery_images or [])
+    else:
+        gallery = _musician_gallery_images(db, profile)
     # Ensure profile photo is first in the carousel when present.
     if profile.profile_image_url and profile.profile_image_url not in gallery:
         gallery = [profile.profile_image_url, *gallery]
@@ -332,8 +340,9 @@ def _get_contractor_profile_or_404(db: Session, current_user: User) -> Contracto
     response_model=PlatformStatsOut,
     status_code=status.HTTP_200_OK,
 )
-def get_platform_stats(db: Session = Depends(deps.get_db)):
+def get_platform_stats(response: Response, db: Session = Depends(deps.get_db)):
     """Cifras reales y públicas para la landing (sin datos inventados)."""
+    response.headers["Cache-Control"] = "public, max-age=60"
     candidates = _published_musician_query(db).all()
     listed = [p for p in candidates if is_musician_listed_publicly(db, p)]
 
@@ -383,7 +392,32 @@ def list_musician_profiles(
         .limit(limit)
         .all()
     )
-    return [_to_musician_list_out(db, profile) for profile in page]
+    if not page:
+        return []
+    # Batch-load gallery images in a single query to avoid N+1 per musician.
+    page_ids = [p.id for p in page]
+    media_rows = (
+        db.query(MusicianMedia.musician_id, MusicianMedia.url)
+        .filter(
+            MusicianMedia.musician_id.in_(page_ids),
+            MusicianMedia.type == MediaType.image,
+        )
+        .order_by(
+            MusicianMedia.musician_id.asc(),
+            MusicianMedia.order_index.asc(),
+            MusicianMedia.created_at.asc(),
+        )
+        .all()
+    )
+    images_by_musician: dict = {}
+    for mid, url in media_rows:
+        if url:
+            images_by_musician.setdefault(mid, []).append(url)
+    results = []
+    for profile in page:
+        item = _to_musician_list_out(db, profile, preloaded_images=images_by_musician.get(profile.id))
+        results.append(item)
+    return results
 
 
 @router.get(
@@ -400,8 +434,7 @@ def get_my_musician_profile(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Solo los músicos pueden acceder a su perfil de músico",
         )
-    profile = _get_musician_profile_or_404(db, current_user)
-    return _with_public_team(db, profile)
+    return _get_musician_profile_or_404(db, current_user)
 
 
 @router.get(

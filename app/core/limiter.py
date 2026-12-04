@@ -65,7 +65,7 @@ def rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded) -> Res
     return JSONResponse(
         {
             "detail": "Demasiadas peticiones. Por favor, intenta de nuevo en un momento.",
-            "error": f"Rate limit exceeded: {exc.detail}",
+            "code": "rate_limit_exceeded",
         },
         status_code=429,
         headers=headers,

@@ -269,12 +269,13 @@ def render_booking_contract_pdf_response(
         if contract.contract_signed_pdf_url:
             filename_base = f"contrato-firmado-{booking_id}"
 
+    cache_control = "private, max-age=300" if contract.contractor_signed else "private, no-store"
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={
             "Content-Disposition": f'inline; filename="{filename_base}.pdf"',
-            "Cache-Control": "private, no-store",
+            "Cache-Control": cache_control,
         },
     )
 

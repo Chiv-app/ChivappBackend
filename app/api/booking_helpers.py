@@ -80,6 +80,7 @@ def serialize_booking_out(
             "price_agreed": None,
             "platform_fee_percent": None,
             "platform_fee_amount": None,
+            "first_booking_promo_applied": False,
             "musician_quote_notes": None,
             "rejection_reason": None,
             "cancellation_refund_percent": None,

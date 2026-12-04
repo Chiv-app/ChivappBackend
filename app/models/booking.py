@@ -4,6 +4,7 @@ from datetime import datetime
 from sqlalchemy import (
     CheckConstraint,
     Column,
+    Index,
     String,
     Date,
     Time,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     Text,
     Integer,
     Boolean,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
@@ -41,6 +43,9 @@ class Booking(Base):
         CheckConstraint("price_agreed IS NULL OR price_agreed > 0", name="ck_booking_price_agreed_positive"),
         CheckConstraint("platform_fee_amount IS NULL OR platform_fee_amount >= 0", name="ck_booking_fee_amount_nonneg"),
         CheckConstraint("cancellation_refund_amount IS NULL OR cancellation_refund_amount >= 0", name="ck_booking_refund_amount_nonneg"),
+        Index("ix_booking_contractor_created", "contractor_id", "created_at"),
+        Index("ix_booking_musician_event_date", "musician_id", "event_date"),
+        Index("ix_booking_status", "status"),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -67,6 +72,10 @@ class Booking(Base):
     # Snapshot: comisión de plataforma sobre price_agreed (la paga el contratista).
     platform_fee_percent = Column(Numeric(5, 2), nullable=True)
     platform_fee_amount = Column(Numeric(12, 2), nullable=True)
+    # True si esta reserva aplica la promo de 1ra contrata del contratista (0% comisión + 0% pasarela).
+    first_booking_promo_applied = Column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
 
     musician_quote_notes = Column(String, nullable=True)
     quoted_at = Column(UTCDateTime, nullable=True)

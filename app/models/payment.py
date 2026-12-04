@@ -65,6 +65,7 @@ class Payment(Base):
 
     __table_args__ = (
         CheckConstraint("amount >= 0", name="ck_payment_amount_nonneg"),
+        Index("ix_payment_booking_created", "booking_id", "created_at"),
         # Un pago de la pasarela se registra una sola vez. Las filas de reembolso
         # repiten el id del pago original, por eso se excluyen.
         Index(

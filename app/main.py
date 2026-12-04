@@ -1,7 +1,9 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -80,6 +82,46 @@ app = FastAPI(
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
+
+
+_VALIDATION_MESSAGES_ES = {
+    "missing": "Este campo es obligatorio.",
+    "string_too_short": "El valor es demasiado corto.",
+    "string_too_long": "El valor supera el máximo permitido.",
+    "value_error": "El valor ingresado no es válido.",
+    "int_parsing": "Debe ser un número entero válido.",
+    "float_parsing": "Debe ser un número válido.",
+    "date_from_datetime_parsing": "Ingresa una fecha válida (AAAA-MM-DD).",
+    "time_parsing": "Ingresa una hora válida (HH:MM).",
+    "uuid_parsing": "Identificador con formato inválido.",
+}
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_request: Request, exc: RequestValidationError):
+    field_errors: dict[str, str] = {}
+    for err in exc.errors():
+        loc = [str(part) for part in err.get("loc", ()) if part not in ("body", "query", "path")]
+        field_key = ".".join(loc) if loc else "general"
+        err_type = str(err.get("type") or "")
+        raw_msg = str(err.get("msg") or "Valor inválido.")
+        if raw_msg.startswith("Value error, "):
+            msg = raw_msg[len("Value error, "):]
+        else:
+            msg = _VALIDATION_MESSAGES_ES.get(err_type, raw_msg)
+        if field_key not in field_errors:
+            field_errors[field_key] = msg
+
+    summary = next(iter(field_errors.values()), "Revisa los datos ingresados.")
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": summary,
+            "code": "validation_error",
+            "field_errors": field_errors,
+            "errors": jsonable_encoder(exc.errors()),
+        },
+    )
 # Aplica RATE_LIMIT_DEFAULT a todos los endpoints sin límite propio.
 app.add_middleware(SlowAPIMiddleware)
 

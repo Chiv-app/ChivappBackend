@@ -429,8 +429,28 @@ def expected_payment_amount(db: Session, booking: Booking, payment_type: str) ->
     """Monto que la reserva debe pagar. Única fuente de verdad: nunca se usa el
     monto que envía el cliente."""
     if normalize_payment_type(payment_type) == FULL_PAYMENT_TYPE:
-        # Cobro único del 100 %: precio + comisión de plataforma + costo de pasarela.
-        from app.services.platform_payment import contractor_payable_total
+        # Cobro único del 100 %: precio + comisión de plataforma + costo de pasarela
+        # (o tarifa exacta del músico si aplica promo de 1ra contrata 0%).
+        from app.services.platform_payment import (
+            contractor_payable_total,
+            is_contractor_eligible_for_first_booking_promo,
+            sync_booking_platform_fee,
+        )
+
+        # Anti-abuso: si el contratista abrió 2 cotizaciones con promo y ya pagó la 1ra,
+        # la 2da se recalcula automáticamente a comisión normal antes de cobrar.
+        if (
+            getattr(booking, "first_booking_promo_applied", False)
+            and booking.status in PAYABLE_BOOKING_STATUSES
+            and booking.contractor_id is not None
+        ):
+            if not is_contractor_eligible_for_first_booking_promo(
+                db,
+                contractor_id=booking.contractor_id,
+                exclude_booking_id=booking.id,
+            ):
+                sync_booking_platform_fee(db, booking, use_current_settings=True)
+                db.flush()
 
         return contractor_payable_total(booking) or Decimal("0")
     raise ValueError("Tipo de pago no soportado")

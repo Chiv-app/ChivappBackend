@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 from sqlalchemy import (
-    Column, String, Integer, Enum, ForeignKey
+    Column, String, Integer, Enum, ForeignKey, Index
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
@@ -19,6 +19,9 @@ class MediaType(str, enum.Enum):
 
 class MusicianMedia(Base):
     __tablename__ = "musician_media"
+    __table_args__ = (
+        Index("ix_musician_media_musician_type_order", "musician_id", "type", "order_index"),
+    )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
 
