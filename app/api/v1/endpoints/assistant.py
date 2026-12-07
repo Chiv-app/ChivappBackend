@@ -175,6 +175,7 @@ def _serialize_whatsapp_channel(channel: MusicianWhatsAppChannel) -> WhatsAppCha
         ignore_ensemble_members=bool(channel.ignore_ensemble_members),
         ignore_personal_chats=bool(channel.ignore_personal_chats),
         ignored_phones=list(channel.ignored_phones or []),
+        ignored_contact_labels=dict(channel.ignored_contact_labels or {}),
         webhook_url=webhook_url,
         verify_token=verify_token,
         meta_app_id=meta_app_id,
@@ -478,6 +479,22 @@ def update_whatsapp_channel_settings(
                 cleaned.append(np)
         channel.ignored_phones = cleaned[:1000]
 
+    if payload.ignored_contact_labels is not None:
+        allowed_phones = set(channel.ignored_phones or [])
+        cleaned_labels: dict[str, str] = {}
+        for raw_phone, raw_name in payload.ignored_contact_labels.items():
+            np = normalize_phone(raw_phone) or (raw_phone or "").strip()
+            name = (raw_name or "").strip()[:80]
+            if np and name and (not allowed_phones or np in allowed_phones):
+                cleaned_labels[np] = name
+        channel.ignored_contact_labels = cleaned_labels
+    elif payload.ignored_phones is not None:
+        allowed_phones = set(channel.ignored_phones or [])
+        existing_labels = dict(channel.ignored_contact_labels or {})
+        channel.ignored_contact_labels = {
+            k: v for k, v in existing_labels.items() if k in allowed_phones
+        }
+
     db.commit()
     db.refresh(channel)
     return _serialize_whatsapp_channel(channel)
@@ -599,6 +616,10 @@ def block_conversation_contact(
         if norm_phone not in norm_existing:
             norm_existing.append(norm_phone)
         wa_channel.ignored_phones = norm_existing[:1000]
+        if conv.client_name and conv.client_name.strip():
+            labels = dict(wa_channel.ignored_contact_labels or {})
+            labels[norm_phone] = conv.client_name.strip()[:80]
+            wa_channel.ignored_contact_labels = labels
 
     conv.status = "paused_by_musician"
     conv.escalation_reason = "Contacto agregado a tu lista de números excluidos"

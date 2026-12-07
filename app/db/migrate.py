@@ -667,6 +667,7 @@ MIGRATION_STATEMENTS = [
         ignore_ensemble_members BOOLEAN NOT NULL DEFAULT FALSE,
         ignore_personal_chats BOOLEAN NOT NULL DEFAULT TRUE,
         ignored_phones JSONB NOT NULL DEFAULT '[]'::jsonb,
+        ignored_contact_labels JSONB NOT NULL DEFAULT '{}'::jsonb,
         connected_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
@@ -674,6 +675,7 @@ MIGRATION_STATEMENTS = [
     """,
     "CREATE UNIQUE INDEX IF NOT EXISTS ix_musician_whatsapp_channel_user_id ON musician_whatsapp_channel (user_id)",
     "CREATE UNIQUE INDEX IF NOT EXISTS ix_musician_whatsapp_channel_phone_number_id ON musician_whatsapp_channel (phone_number_id)",
+    "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS ignored_contact_labels JSONB NOT NULL DEFAULT '{}'::jsonb",
     """
     CREATE TABLE IF NOT EXISTS assistant_conversation (
         id UUID PRIMARY KEY,

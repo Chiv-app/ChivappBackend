@@ -98,6 +98,7 @@ class MusicianWhatsAppChannel(Base):
     ignore_ensemble_members = Column(Boolean, nullable=False, default=True, server_default=text("true"))
     ignore_personal_chats = Column(Boolean, nullable=False, default=True, server_default=text("true"))
     ignored_phones = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    ignored_contact_labels = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
 
     # Overrides individuales de cupo y pausa de emergencia administrados por Admin.
     ai_calls_limit_override = Column(Integer, nullable=True)

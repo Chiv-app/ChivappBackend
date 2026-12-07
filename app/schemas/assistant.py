@@ -107,6 +107,7 @@ class WhatsAppChannelSettingsUpdate(BaseModel):
     ignore_ensemble_members: Optional[bool] = None
     ignore_personal_chats: Optional[bool] = None
     ignored_phones: Optional[list[str]] = None
+    ignored_contact_labels: Optional[dict[str, str]] = None
 
 
 class WhatsAppChannelOut(BaseModel):
@@ -120,6 +121,7 @@ class WhatsAppChannelOut(BaseModel):
     ignore_ensemble_members: bool = False
     ignore_personal_chats: bool = True
     ignored_phones: list[str] = Field(default_factory=list)
+    ignored_contact_labels: dict[str, str] = Field(default_factory=dict)
     webhook_url: str
     verify_token: str
     meta_app_id: Optional[str] = None
