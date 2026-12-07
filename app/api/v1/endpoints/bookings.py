@@ -847,6 +847,9 @@ def quote_booking(
     else:
         notify_booking_quoted(db, contractor_user, str(booking.id))
 
+    from app.services.booking_notifications import mark_booking_notifications_read
+
+    mark_booking_notifications_read(db, user_id=current_user.id, booking_id=booking.id)
     db.commit()
     db.refresh(booking)
     return booking
@@ -887,6 +890,9 @@ def reject_quote(
                 by_role="contractor",
             )
 
+    from app.services.booking_notifications import mark_booking_notifications_read
+
+    mark_booking_notifications_read(db, user_id=current_user.id, booking_id=booking.id)
     db.commit()
     db.refresh(booking)
     return booking
@@ -942,6 +948,9 @@ def accept_quote(
 
     musician_user = _load_musician_user(db, musician)
     contractor_user = current_user
+    from app.services.booking_notifications import mark_booking_notifications_read
+
+    mark_booking_notifications_read(db, user_id=current_user.id, booking_id=booking.id)
 
     try:
         contract = create_booking_contract(
@@ -1231,6 +1240,10 @@ def cancel_booking(
             str(booking.id),
             by_role=cancelled_by,
         )
+
+    from app.services.booking_notifications import mark_booking_notifications_read
+
+    mark_booking_notifications_read(db, user_id=current_user.id, booking_id=booking.id)
 
     if booking.cancellation_refund_status == REFUND_PENDING_APPROVAL:
         notify_admins(

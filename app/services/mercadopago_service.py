@@ -474,6 +474,13 @@ def _confirm_booking_notifications_and_calendar(db: Session, booking: Booking) -
     if not musician_user:
         return
 
+    if contractor_user is not None:
+        from app.services.booking_notifications import mark_booking_notifications_read
+
+        mark_booking_notifications_read(
+            db, user_id=contractor_user.id, booking_id=booking.id
+        )
+
     notify_booking_confirmed(db, musician_user, str(booking.id), contractor_user)
 
     from app.services.calendar_service import (

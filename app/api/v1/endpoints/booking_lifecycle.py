@@ -642,6 +642,9 @@ def create_final_booking_review(
             if current_user.role == UserRole.contractor
             else contractor_user
         )
+        from app.services.booking_notifications import mark_booking_notifications_read
+
+        mark_booking_notifications_read(db, user_id=current_user.id, booking_id=booking.id)
         notify_booking_completed(db, other, str(booking.id))
 
         db.commit()
@@ -709,6 +712,9 @@ def create_final_booking_review(
             if current_user.role == UserRole.contractor
             else contractor_user
         )
+        from app.services.booking_notifications import mark_booking_notifications_read
+
+        mark_booking_notifications_read(db, user_id=current_user.id, booking_id=booking.id)
         notify_booking_completed(db, other, str(booking.id))
         db.commit()
         db.refresh(booking)
@@ -1330,6 +1336,9 @@ def complete_booking(
         if current_user.role == UserRole.contractor
         else contractor_user
     )
+    from app.services.booking_notifications import mark_booking_notifications_read
+
+    mark_booking_notifications_read(db, user_id=current_user.id, booking_id=booking.id)
     notify_booking_completed(db, other, str(booking.id))
 
     db.commit()

@@ -51,6 +51,50 @@ def notify_admins(
         )
 
 
+def mark_booking_notifications_read(
+    db: Session,
+    *,
+    user_id,
+    booking_id,
+    types: tuple[str, ...] | None = None,
+) -> int:
+    """Marca como leídas las notificaciones no leídas de una reserva para un usuario."""
+    if not user_id or not booking_id:
+        return 0
+    query = db.query(Notification).filter(
+        Notification.user_id == user_id,
+        Notification.is_read == False,  # noqa: E712
+        Notification.meta["booking_id"].astext == str(booking_id),
+    )
+    if types:
+        query = query.filter(Notification.type.in_(types))
+    return int(query.update({Notification.is_read: True}, synchronize_session=False) or 0)
+
+
+def mark_admin_notifications_read(
+    db: Session,
+    *,
+    types: tuple[str, ...] | None = None,
+    meta_key: str | None = None,
+    meta_value=None,
+) -> int:
+    """Marca como leídas las notificaciones administrativas de un registro ya validado/resuelto."""
+    admin_ids = [
+        row[0] for row in db.query(User.id).filter(User.role == UserRole.admin).all()
+    ]
+    if not admin_ids:
+        return 0
+    query = db.query(Notification).filter(
+        Notification.user_id.in_(admin_ids),
+        Notification.is_read == False,  # noqa: E712
+    )
+    if types:
+        query = query.filter(Notification.type.in_(types))
+    if meta_key and meta_value is not None:
+        query = query.filter(Notification.meta[meta_key].astext == str(meta_value))
+    return int(query.update({Notification.is_read: True}, synchronize_session=False) or 0)
+
+
 def notify_booking_created(db: Session, musician_user: User, booking_id: str) -> None:
     notify_user(
         db,

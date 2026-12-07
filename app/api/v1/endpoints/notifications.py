@@ -1,5 +1,6 @@
 import hashlib
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api import deps
@@ -7,8 +8,14 @@ from app.api.booking_helpers import parse_uuid
 from app.models.user import User
 from app.models.notification import Notification
 from app.schemas.notification import NotificationOut
+from app.services.booking_notifications import mark_booking_notifications_read
 
 router = APIRouter(prefix="/notifications", tags=["Notifications"])
+
+
+class MarkReadByReferenceIn(BaseModel):
+    booking_id: str | None = None
+    types: list[str] | None = None
 
 
 @router.get("/me", response_model=list[NotificationOut])
@@ -71,6 +78,38 @@ def mark_all_notifications_as_read(
     )
     db.commit()
     return {"ok": True, "updated": int(updated or 0)}
+
+
+@router.post("/read-by-reference")
+def mark_notifications_read_by_reference(
+    payload: MarkReadByReferenceIn,
+    current_user: User = Depends(deps.get_current_user),
+    db: Session = Depends(deps.get_db),
+):
+    """Marca como leídas las notificaciones asociadas a una reserva o tipo al abrirla."""
+    updated = 0
+    types_tuple = tuple(t.strip() for t in (payload.types or []) if t and t.strip()) or None
+    if payload.booking_id:
+        booking_uuid = parse_uuid(payload.booking_id, "booking_id")
+        updated = mark_booking_notifications_read(
+            db,
+            user_id=current_user.id,
+            booking_id=booking_uuid,
+            types=types_tuple,
+        )
+    elif types_tuple:
+        updated = int(
+            db.query(Notification)
+            .filter(
+                Notification.user_id == current_user.id,
+                Notification.is_read == False,  # noqa: E712
+                Notification.type.in_(types_tuple),
+            )
+            .update({Notification.is_read: True}, synchronize_session=False)
+            or 0
+        )
+    db.commit()
+    return {"ok": True, "updated": updated}
 
 
 @router.post("/{notification_id}/read", response_model=NotificationOut)

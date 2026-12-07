@@ -563,6 +563,14 @@ def approve_musician_profile(
         profile_role="musician",
         profile_id=str(profile.id),
     )
+    from app.services.booking_notifications import mark_admin_notifications_read
+
+    mark_admin_notifications_read(
+        db,
+        types=("profile_review_requested",),
+        meta_key="profile_id",
+        meta_value=profile.id,
+    )
     record_admin_audit(
         db,
         admin_user=current_admin,
@@ -610,6 +618,14 @@ def reject_musician_profile(
         profile_role="musician",
         profile_id=str(profile.id),
         reason=profile.rejection_reason,
+    )
+    from app.services.booking_notifications import mark_admin_notifications_read
+
+    mark_admin_notifications_read(
+        db,
+        types=("profile_review_requested",),
+        meta_key="profile_id",
+        meta_value=profile.id,
     )
     record_admin_audit(
         db,
@@ -716,6 +732,14 @@ def approve_contractor_profile(
         profile_role="contractor",
         profile_id=str(profile.id),
     )
+    from app.services.booking_notifications import mark_admin_notifications_read
+
+    mark_admin_notifications_read(
+        db,
+        types=("profile_review_requested",),
+        meta_key="profile_id",
+        meta_value=profile.id,
+    )
     record_admin_audit(
         db,
         admin_user=current_admin,
@@ -763,6 +787,14 @@ def reject_contractor_profile(
         profile_role="contractor",
         profile_id=str(profile.id),
         reason=profile.rejection_reason,
+    )
+    from app.services.booking_notifications import mark_admin_notifications_read
+
+    mark_admin_notifications_read(
+        db,
+        types=("profile_review_requested",),
+        meta_key="profile_id",
+        meta_value=profile.id,
     )
     record_admin_audit(
         db,
@@ -1211,6 +1243,14 @@ def approve_refund(
             if booking.cancellation_refund_status == "processing"
             else 0.0,
         )
+    from app.services.booking_notifications import mark_admin_notifications_read
+
+    mark_admin_notifications_read(
+        db,
+        types=("admin_refund_approval_requested",),
+        meta_key="booking_id",
+        meta_value=booking.id,
+    )
     record_admin_audit(
         db,
         admin_user=current_admin,
