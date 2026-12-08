@@ -53,8 +53,8 @@ def create_booking_contract(
         title=title,
         body=body,
         context=context,
-        musician_signed=bool(sig_url),
-        musician_sign_timestamp=now if sig_url else None,
+        musician_signed=True,
+        musician_sign_timestamp=now,
         musician_signature_url=sig_url,
     )
     if booking.status in (BookingStatus.requested, BookingStatus.accepted):

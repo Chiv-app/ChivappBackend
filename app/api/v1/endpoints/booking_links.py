@@ -76,15 +76,6 @@ def _assert_musician_eligible_for_link(musician: MusicianProfile | None, *, for_
                 else "El músico no está disponible para reservas."
             ),
         )
-    if not (musician.signature_image_url and musician.signature_image_url.strip()):
-        raise HTTPException(
-            status_code=400 if for_owner else 404,
-            detail=(
-                "Debes registrar tu firma digital en tu perfil antes de crear links de pago."
-                if for_owner
-                else "El músico no está disponible para reservas."
-            ),
-        )
 
 
 @router.post("", response_model=BookingLinkOut, include_in_schema=False)
@@ -974,14 +965,14 @@ def checkout_booking_link(
 
         if saved_sig_url:
             contract.contractor_signature_url = saved_sig_url
-            contract.contractor_signed = True
-            contract.contractor_sign_timestamp = datetime.utcnow()
-            contract.contractor_sign_ip = client_ip
-            booking.status = (
-                BookingStatus.payment_retained
-                if is_direct_mode
-                else BookingStatus.contract_signed
-            )
+        contract.contractor_signed = True
+        contract.contractor_sign_timestamp = datetime.utcnow()
+        contract.contractor_sign_ip = client_ip
+        booking.status = (
+            BookingStatus.payment_retained
+            if is_direct_mode
+            else BookingStatus.contract_signed
+        )
         if is_direct_mode:
             contract.context = {
                 **(contract.context or {}),

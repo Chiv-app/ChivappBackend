@@ -170,8 +170,6 @@ def validate_musician_profile(db: Session, profile: MusicianProfile) -> ProfileV
     contract_missing: list[str] = []
     if contract_html_text_length(profile.contract_template_body) < 50:
         contract_missing.append("contract_template_body")
-    if not (profile.signature_image_url or "").strip():
-        contract_missing.append("signature_image_url")
 
     steps = [
         ValidationStep(
@@ -241,7 +239,7 @@ def validate_musician_profile(db: Session, profile: MusicianProfile) -> ProfileV
         ValidationStep(
             9,
             "contract",
-            "Plantilla y firma de contrato",
+            "Plantilla de contrato",
             not contract_missing,
             contract_missing,
             required=True,
@@ -273,10 +271,6 @@ def validate_contractor_profile(profile: ContractorProfile) -> ProfileValidation
     user = getattr(profile, "user", None)
     if not user or not getattr(user, "fullname", None) or not user.fullname.strip():
         personal_missing.append("fullname")
-    if not profile.document_type or not profile.document_type.strip():
-        personal_missing.append("document_type")
-    if not profile.document_number or not profile.document_number.strip():
-        personal_missing.append("document_number")
     if not profile.address or not profile.address.strip():
         personal_missing.append("address")
     if not profile.city or not profile.city.strip():
@@ -298,15 +292,19 @@ def validate_contractor_profile(profile: ContractorProfile) -> ProfileValidation
         ValidationStep(
             2,
             "documents",
-            "Documento de identidad",
+            "Documento de identidad (opcional)",
             not documents_missing,
             documents_missing,
-            required=True,
+            required=False,
         ),
     ]
 
-    current_step = next((step.id for step in steps if not step.completed), len(steps) + 1)
-    can_submit = all(step.completed for step in steps)
+    required_steps = [step for step in steps if step.required]
+    current_step = next(
+        (step.id for step in required_steps if not step.completed),
+        len(steps) + 1,
+    )
+    can_submit = all(step.completed for step in required_steps)
 
     return ProfileValidationResult(
         status=profile.status,

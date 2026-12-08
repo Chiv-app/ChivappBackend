@@ -82,13 +82,14 @@ class MercadoPagoPreferenceRequest(BaseModel):
     payment_type: str = Field(default="full", pattern="^full$")
     amount: float | None = None
     signature_image_url: str | None = None
+    accept_terms: bool = False
     sign_ip: str | None = None
     contract_body_sha256: str | None = None
     payer_email: str | None = None
 
     @model_validator(mode="after")
     def require_sha256_when_signing(self):
-        if self.signature_image_url and not (self.contract_body_sha256 and self.contract_body_sha256.strip()):
+        if (self.signature_image_url or self.accept_terms) and not (self.contract_body_sha256 and self.contract_body_sha256.strip()):
             raise ValueError("Debes incluir contract_body_sha256 al enviar la firma del contrato.")
         return self
 
@@ -123,13 +124,14 @@ class MercadoPagoProcessPaymentRequest(BaseModel):
 
     @model_validator(mode="after")
     def require_sha256_when_signing(self):
-        if self.signature_image_url and not (self.contract_body_sha256 and self.contract_body_sha256.strip()):
+        if (self.signature_image_url or self.accept_terms) and not (self.contract_body_sha256 and self.contract_body_sha256.strip()):
             raise ValueError("Debes incluir contract_body_sha256 al enviar la firma del contrato.")
         return self
     device_id: str | None = None
     identification_type: str | None = None
     identification_number: str | None = None
     signature_image_url: str | None = None
+    accept_terms: bool = False
     sign_ip: str | None = None
     contract_body_sha256: str | None = None
 

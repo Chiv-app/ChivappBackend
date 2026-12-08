@@ -972,7 +972,7 @@ def test_fe5_01_pending_mercadopago_persists_initiated_and_blocks_second_charge(
 def test_bug5_03_and_fe5_11_booking_link_requires_signature_and_spanish_completeness(
     client, db_session
 ):
-    """BUG5-03 y FE5-11: crear link exige firma del músico y completitud exige paso 9 con etiquetas en español."""
+    """FE5-11 + clickwrap internacional: crear link no exige firma dibujada y completitud mantiene etiquetas en español."""
     from app.services.profile_validation import validate_musician_profile
 
     _, musician_user, musician, _, _ = _setup_users(db_session)
@@ -980,22 +980,12 @@ def test_bug5_03_and_fe5_11_booking_link_requires_signature_and_spanish_complete
     contract_step = next(step for step in validation.steps if step.id == 9)
     assert contract_step.required is True
 
-    # Al no tener firma ni DNI, missing_fields debe estar íntegramente en español
-    assert any("firma" in item.lower() for item in validation.missing_fields)
+    # Al no tener documento ni plantilla completa, missing_fields debe estar íntegramente en español
+    assert any("documento" in item.lower() or "contrato" in item.lower() for item in validation.missing_fields)
     for label in validation.missing_fields:
-        assert "_" not in label  # No debe exponer claves crudas tipo "signature_image_url"
+        assert "_" not in label  # No debe exponer claves crudas tipo "id_document_url"
 
     _auth_cookie(client, musician_user)
-    res_no_sig = client.post(
-        "/api/v1/booking-links",
-        json={"price": 300.0},
-    )
-    assert res_no_sig.status_code == 400
-    assert "firma" in res_no_sig.json()["detail"].lower()
-
-    musician.signature_image_url = "https://storage.chiv.app/signatures/musician-v4.png"
-    db_session.commit()
-
     res_ok = client.post(
         "/api/v1/booking-links",
         json={"price": 300.0},

@@ -785,12 +785,6 @@ def quote_booking(
 
     is_update = booking.status == BookingStatus.accepted
 
-    if not (musician.signature_image_url or "").strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Debes registrar tu firma digital antes de enviar una cotización",
-        )
-
     if not musician.contract_template_body or len(musician.contract_template_body.strip()) < 50:
         from app.services.contract_pdf import (
             DEFAULT_CONTRACT_TEMPLATE_BODY,
@@ -1082,12 +1076,6 @@ def accept_quote(
     ).first()
     if not musician:
         raise HTTPException(404, "Músico no encontrado")
-
-    if not (musician.signature_image_url or "").strip():
-        raise HTTPException(
-            status_code=400,
-            detail="El músico aún no ha registrado su firma digital para el contrato",
-        )
 
     musician_user = _load_musician_user(db, musician)
     contractor_user = current_user

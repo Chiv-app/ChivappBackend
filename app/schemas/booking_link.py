@@ -196,7 +196,7 @@ class BookingLinkCheckout(BaseModel):
     fullname: str = Field(..., min_length=2, max_length=100)
     email: EmailStr
     phone: str = Field(..., min_length=6, max_length=30)
-    document_number: Optional[str] = Field(None, min_length=8, max_length=20)
+    document_number: Optional[str] = Field(None, min_length=4, max_length=30)
     signature_image_url: Optional[str] = None
     accept_terms: bool = True
     otp: Optional[str] = Field(default=None, min_length=6, max_length=6)

@@ -785,8 +785,8 @@ def create_mercadopago_preference(
     # Validar el monto y el estado ANTES de mutar/firmar el contrato (BUG-17)
     total_amount = _server_amount(db, booking, payload.payment_type, payload.amount)
 
-    # Si se envía firma del contrato durante la confirmación inicial
-    if payload.signature_image_url and booking.status in (
+    # Si se envía firma o aceptación electrónica del contrato durante la confirmación inicial
+    if (payload.signature_image_url or payload.accept_terms or payload.contract_body_sha256) and booking.status in (
         BookingStatus.accepted,
         BookingStatus.contract_pending,
         BookingStatus.contract_signed,
@@ -797,20 +797,21 @@ def create_mercadopago_preference(
                 detail="Debes incluir contract_body_sha256 para verificar el texto firmado.",
             )
         sig_url = payload.signature_image_url
-        if sig_url.startswith("data:image/"):
-            from app.services.uploads import save_data_url_upload
+        if sig_url:
+            if sig_url.startswith("data:image/"):
+                from app.services.uploads import save_data_url_upload
 
-            try:
-                sig_url = save_data_url_upload(
-                    sig_url,
-                    private=True,
-                    owner_id=current_user.id,
-                    db=db,
-                )
-            except ValueError as exc:
-                raise HTTPException(400, detail=str(exc)) from exc
-        else:
-            assert_private_upload_owned(db, sig_url, current_user.id, "archivo de firma")
+                try:
+                    sig_url = save_data_url_upload(
+                        sig_url,
+                        private=True,
+                        owner_id=current_user.id,
+                        db=db,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, detail=str(exc)) from exc
+            else:
+                assert_private_upload_owned(db, sig_url, current_user.id, "archivo de firma")
         from app.api.v1.endpoints.contracts import _ensure_booking_contract
         from app.services.contract_pdf import compute_contract_body_sha256
 
@@ -830,7 +831,8 @@ def create_mercadopago_preference(
             contract.contractor_signed = True
             contract.contractor_sign_timestamp = now
             contract.contractor_sign_ip = real_ip
-            contract.contractor_signature_url = sig_url
+            if sig_url:
+                contract.contractor_signature_url = sig_url
             ctx = dict(contract.context or {})
             ctx["__signed_body_sha256__"] = current_sha
             contract.context = ctx
@@ -963,8 +965,8 @@ def process_mercadopago_direct_payment(
     # Validar el monto y el estado ANTES de mutar/firmar el contrato (BUG-17)
     total_amount = _server_amount(db, booking, payload.payment_type, payload.amount)
 
-    # Si se envía firma del contrato durante la confirmación inicial
-    if payload.signature_image_url and booking.status in (
+    # Si se envía firma o aceptación electrónica del contrato durante la confirmación inicial
+    if (payload.signature_image_url or payload.accept_terms or payload.contract_body_sha256) and booking.status in (
         BookingStatus.accepted,
         BookingStatus.contract_pending,
         BookingStatus.contract_signed,
@@ -975,20 +977,21 @@ def process_mercadopago_direct_payment(
                 detail="Debes incluir contract_body_sha256 para verificar el texto firmado.",
             )
         sig_url = payload.signature_image_url
-        if sig_url.startswith("data:image/"):
-            from app.services.uploads import save_data_url_upload
+        if sig_url:
+            if sig_url.startswith("data:image/"):
+                from app.services.uploads import save_data_url_upload
 
-            try:
-                sig_url = save_data_url_upload(
-                    sig_url,
-                    private=True,
-                    owner_id=current_user.id,
-                    db=db,
-                )
-            except ValueError as exc:
-                raise HTTPException(400, detail=str(exc)) from exc
-        else:
-            assert_private_upload_owned(db, sig_url, current_user.id, "archivo de firma")
+                try:
+                    sig_url = save_data_url_upload(
+                        sig_url,
+                        private=True,
+                        owner_id=current_user.id,
+                        db=db,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, detail=str(exc)) from exc
+            else:
+                assert_private_upload_owned(db, sig_url, current_user.id, "archivo de firma")
         from app.api.v1.endpoints.contracts import _ensure_booking_contract
         from app.services.contract_pdf import compute_contract_body_sha256
 
@@ -1008,7 +1011,8 @@ def process_mercadopago_direct_payment(
             contract.contractor_signed = True
             contract.contractor_sign_timestamp = now
             contract.contractor_sign_ip = real_ip
-            contract.contractor_signature_url = sig_url
+            if sig_url:
+                contract.contractor_signature_url = sig_url
             ctx = dict(contract.context or {})
             ctx["__signed_body_sha256__"] = current_sha
             contract.context = ctx

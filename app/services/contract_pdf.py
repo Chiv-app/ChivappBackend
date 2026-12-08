@@ -552,6 +552,8 @@ def render_contract_pdf_bytes(
             required=False,
             missing_message="No se encontró la imagen de firma del contratista",
         )
+
+    if signed_at is not None or signature_image_url:
         if signed_at is not None:
             peru_signed_at = to_peru_datetime(signed_at)
             signed_at_label = (
@@ -560,11 +562,14 @@ def render_contract_pdf_bytes(
                 else signed_at.strftime("%d/%m/%Y %H:%M")
             )
             safe_sign_ip = html_escape(str(sign_ip)) if sign_ip else ""
+            signed_sha = html_escape(str(ctx.get("__signed_body_sha256__") or ""))
             acceptance_lines = [
-                "<b>Aceptación de términos y condiciones</b>",
+                "<b>Aceptación electrónica del contrato (clickwrap)</b>",
                 (
-                    f"El cliente aceptó digitalmente este contrato el {html_escape(signed_at_label)}"
-                    + (f" (IP: {safe_sign_ip})." if safe_sign_ip else ".")
+                    f"Aceptado electrónicamente por {html_escape(ctx.get('{{nombre_cliente}}', 'el cliente'))} el {html_escape(signed_at_label)}"
+                    + (f" · IP: {safe_sign_ip}" if safe_sign_ip else "")
+                    + (f" · Integridad SHA-256: {signed_sha[:16]}…" if signed_sha else "")
+                    + "."
                 ),
             ]
         pdf_title = f"{title} (firmado)"
