@@ -1524,6 +1524,156 @@ def sync_booking_calendar_endpoint(
     )
 
 
+@router.post("/{booking_id}/contractor-access-link")
+def create_contractor_booking_access_link(
+    booking_id: str,
+    current_user: User = Depends(deps.get_current_user),
+    db: Session = Depends(deps.get_db),
+):
+    """Genera un enlace firmado para que el contratista acceda directamente a la reserva
+    (iniciando sesión o creando su cuenta predefinida como contratista)."""
+    from app.core.jwt import create_signed_state
+
+    booking = get_booking_or_404(db, booking_id)
+    assert_booking_musician_owner(db, booking, current_user)
+    if booking.status == BookingStatus.cancelled:
+        raise HTTPException(
+            status_code=400,
+            detail="No se puede compartir una reserva cancelada.",
+        )
+
+    token = create_signed_state(
+        "contractor_booking_access",
+        {"bid": str(booking.id)},
+        minutes=60 * 24 * 30,
+    )
+    contractor = db.get(User, booking.contractor_id) if booking.contractor_id else None
+    return {
+        "token": token,
+        "path": f"/booking-access/{token}",
+        "contractor_name": contractor.fullname if contractor else None,
+        "contractor_phone": contractor.phone if contractor else None,
+    }
+
+
+@router.get("/contractor-access/{token}/preview")
+def preview_contractor_booking_access(
+    token: str,
+    db: Session = Depends(deps.get_db),
+):
+    """Vista previa pública mínima del enlace compartido de una reserva para el contratista."""
+    from app.core.jwt import decode_signed_state
+
+    payload = decode_signed_state(token, "contractor_booking_access")
+    if not payload or not payload.get("bid"):
+        raise HTTPException(status_code=404, detail="El enlace de acceso es inválido o expiró.")
+
+    booking = get_booking_or_404(db, str(payload["bid"]))
+    if booking.status == BookingStatus.cancelled:
+        raise HTTPException(status_code=410, detail="Esta reserva fue cancelada.")
+
+    contractor = db.get(User, booking.contractor_id) if booking.contractor_id else None
+    raw_email = (contractor.email or "").strip() if contractor else ""
+    lower_email = raw_email.lower()
+    is_placeholder_email = (
+        not lower_email
+        or lower_email.endswith("@guest.chivapp.local")
+        or lower_email.endswith("@walkin.chivapp.local")
+    )
+    has_account = bool(
+        contractor
+        and not is_placeholder_email
+        and (contractor.password_hash is not None or contractor.email_verified_at is not None)
+    )
+    raw_name = (contractor.fullname or "").strip() if contractor else ""
+    clean_name = raw_name if (raw_name and not raw_name.lower().startswith("cliente (")) else None
+
+    return {
+        "booking_id": str(booking.id),
+        "event_type": booking.event_type,
+        "event_date": booking.event_date.isoformat() if booking.event_date else None,
+        "start_time": booking.start_time.isoformat() if booking.start_time else None,
+        "musician_name": booking.musician.stage_name if booking.musician else "Músico",
+        "status": booking.status.value if hasattr(booking.status, "value") else str(booking.status),
+        "has_account": has_account,
+        "prefill_email": None if is_placeholder_email else raw_email,
+        "prefill_name": clean_name,
+    }
+
+
+@router.post("/contractor-access/{token}/claim")
+def claim_contractor_booking_access(
+    token: str,
+    current_user: User = Depends(deps.get_current_user),
+    db: Session = Depends(deps.get_db),
+):
+    """Valida que el usuario autenticado es contratista y vincula la reserva si pertenecía
+    a un cliente invitado/genérico o al mismo correo."""
+    from app.core.jwt import decode_signed_state
+
+    payload = decode_signed_state(token, "contractor_booking_access")
+    if not payload or not payload.get("bid"):
+        raise HTTPException(status_code=404, detail="El enlace de acceso es inválido o expiró.")
+
+    if current_user.role != UserRole.contractor:
+        raise HTTPException(
+            status_code=403,
+            detail="Esta reserva solo puede abrirse con una cuenta de contratista.",
+        )
+
+    booking = (
+        db.query(Booking)
+        .filter(Booking.id == payload["bid"])
+        .with_for_update()
+        .first()
+    )
+    if not booking:
+        raise HTTPException(status_code=404, detail="Reserva no encontrada.")
+    if booking.status == BookingStatus.cancelled:
+        raise HTTPException(status_code=410, detail="Esta reserva fue cancelada.")
+
+    if booking.contractor_id == current_user.id:
+        return {
+            "booking_id": str(booking.id),
+            "claimed": False,
+            "needs_onboarding": not bool(current_user.is_verified),
+        }
+
+    existing_contractor = (
+        db.get(User, booking.contractor_id) if booking.contractor_id else None
+    )
+    existing_email = (
+        (existing_contractor.email or "").strip().lower() if existing_contractor else ""
+    )
+    current_email = (current_user.email or "").strip().lower()
+
+    is_placeholder = (
+        existing_contractor is None
+        or not existing_email
+        or existing_email.endswith("@guest.chivapp.local")
+        or existing_email.endswith("@walkin.chivapp.local")
+        or (
+            existing_contractor.password_hash is None
+            and existing_contractor.email_verified_at is None
+        )
+    )
+    same_email = bool(existing_email and existing_email == current_email)
+
+    if not (is_placeholder or same_email):
+        raise HTTPException(
+            status_code=403,
+            detail="Esta reserva ya está vinculada a otra cuenta de contratista. Inicia sesión con el correo registrado en la reserva.",
+        )
+
+    booking.contractor_id = current_user.id
+    db.commit()
+    return {
+        "booking_id": str(booking.id),
+        "claimed": True,
+        "needs_onboarding": not bool(current_user.is_verified),
+    }
+
+
 
 
 
