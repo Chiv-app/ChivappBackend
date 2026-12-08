@@ -918,7 +918,7 @@ def checkout_booking_link(
     )
     direct_notes = None
     if is_direct_mode and direct_advance_amount is not None and float(direct_advance_amount) > 0:
-        direct_notes = f"Adelanto recibido: S/ {float(direct_advance_amount):.2f}"
+        direct_notes = f"Monto abonado: S/ {float(direct_advance_amount):.2f}"
 
     target_status = (
         BookingStatus.payment_retained
@@ -939,6 +939,7 @@ def checkout_booking_link(
         booking.location_reference = payload.location_reference
         booking.event_description = effective_description
         booking.price_agreed = link.price
+        booking.payment_mode = "direct" if is_direct_mode else "platform"
         if direct_notes and not booking.musician_quote_notes:
             booking.musician_quote_notes = direct_notes
         booking.status = target_status
@@ -946,6 +947,7 @@ def checkout_booking_link(
         booking = Booking(
             musician_id=link.musician_id,
             contractor_id=contractor.id,
+            payment_mode="direct" if is_direct_mode else "platform",
             event_date=effective_date,
             start_time=effective_start,
             end_time=effective_end,

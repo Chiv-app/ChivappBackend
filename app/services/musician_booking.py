@@ -204,12 +204,6 @@ def create_musician_booking(
             detail="Tu perfil de músico debe estar verificado para crear contratas",
         )
 
-    if not (musician.signature_image_url or "").strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Debes registrar tu firma digital antes de crear contratas",
-        )
-
     if contract_html_text_length(musician.contract_template_body) < 50:
         if payload.already_paid:
             from app.services.contract_pdf import (
@@ -288,9 +282,11 @@ def create_musician_booking(
     from app.services.platform_payment import sync_booking_platform_fee
 
     if payload.already_paid:
+        booking.payment_mode = "direct"
         booking.platform_fee_percent = Decimal("0.00")
         booking.platform_fee_amount = Decimal("0.00")
     else:
+        booking.payment_mode = "platform"
         sync_booking_platform_fee(db, booking, use_current_settings=True)
 
     transient_doc = normalize_document_number(payload.document_number)

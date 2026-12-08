@@ -76,6 +76,10 @@ class Booking(Base):
     first_booking_promo_applied = Column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    # "platform" (cobro completo vía Mercado Pago) | "direct" (contrata directa fuera de pasarela, 0% comisión)
+    payment_mode = Column(
+        String, nullable=False, default="platform", server_default=text("'platform'")
+    )
 
     musician_quote_notes = Column(String, nullable=True)
     quoted_at = Column(UTCDateTime, nullable=True)

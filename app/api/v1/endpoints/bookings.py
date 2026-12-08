@@ -814,10 +814,12 @@ def quote_booking(
     from app.services.platform_payment import sync_booking_platform_fee
 
     if payload.payment_mode == "direct":
+        booking.payment_mode = "direct"
         booking.first_booking_promo_applied = False
         booking.platform_fee_percent = Decimal("0.00")
         booking.platform_fee_amount = Decimal("0.00")
     else:
+        booking.payment_mode = "platform"
         sync_booking_platform_fee(db, booking, use_current_settings=True)
 
     if payload.location_address:
@@ -889,10 +891,12 @@ def switch_booking_payment_mode(
         )
 
     if payload.payment_mode == "direct":
+        booking.payment_mode = "direct"
         booking.first_booking_promo_applied = False
         booking.platform_fee_percent = Decimal("0.00")
         booking.platform_fee_amount = Decimal("0.00")
     else:
+        booking.payment_mode = "platform"
         sync_booking_platform_fee(db, booking, use_current_settings=True)
 
     db.commit()
@@ -950,12 +954,15 @@ def confirm_direct_booking(
         )
 
     is_direct_mode = bool(
-        not getattr(booking, "first_booking_promo_applied", False)
-        and booking.platform_fee_amount is not None
-        and Decimal(str(booking.platform_fee_amount)) == Decimal("0.00")
-        and (
-            booking.platform_fee_percent is None
-            or Decimal(str(booking.platform_fee_percent)) == Decimal("0.00")
+        getattr(booking, "payment_mode", "platform") == "direct"
+        or (
+            not getattr(booking, "first_booking_promo_applied", False)
+            and booking.platform_fee_amount is not None
+            and Decimal(str(booking.platform_fee_amount)) == Decimal("0.00")
+            and (
+                booking.platform_fee_percent is None
+                or Decimal(str(booking.platform_fee_percent)) == Decimal("0.00")
+            )
         )
     )
     if not is_direct_mode:
