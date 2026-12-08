@@ -85,6 +85,7 @@ class AdminBookingOut(BaseModel):
     location_address: str
     location_city: str | None
     price_agreed: Decimal | None
+    payment_mode: str = "platform"
     share_enabled: bool
     change_requested_by: str | None
     musician_id: UUID

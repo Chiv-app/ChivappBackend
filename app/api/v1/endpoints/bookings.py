@@ -491,6 +491,17 @@ def _serialize_booking_clean(
             }
         )
 
+    if getattr(booking, "payment_mode", "platform") == "direct":
+        return out.model_copy(
+            update={
+                "first_booking_promo_applied": False,
+                "platform_fee_percent": Decimal("0.00"),
+                "platform_fee_amount": Decimal("0.00")
+                if booking.price_agreed is not None
+                else None,
+            }
+        )
+
     if is_requested or out.platform_fee_percent is None:
         pct = (
             Decimal(str(booking.platform_fee_percent))
@@ -953,18 +964,7 @@ def confirm_direct_booking(
             detail="No puedes confirmar una reserva cuya fecha y hora ya pasaron.",
         )
 
-    is_direct_mode = bool(
-        getattr(booking, "payment_mode", "platform") == "direct"
-        or (
-            not getattr(booking, "first_booking_promo_applied", False)
-            and booking.platform_fee_amount is not None
-            and Decimal(str(booking.platform_fee_amount)) == Decimal("0.00")
-            and (
-                booking.platform_fee_percent is None
-                or Decimal(str(booking.platform_fee_percent)) == Decimal("0.00")
-            )
-        )
-    )
+    is_direct_mode = getattr(booking, "payment_mode", "platform") == "direct"
     if not is_direct_mode:
         raise HTTPException(
             status_code=400,
@@ -1351,6 +1351,7 @@ def reopen_quote(
         db.delete(contract)
 
     booking.price_agreed = None
+    booking.payment_mode = "platform"
     from app.services.platform_payment import sync_booking_platform_fee
     sync_booking_platform_fee(db, booking, use_current_settings=True)
     booking.musician_quote_notes = None
@@ -1754,6 +1755,7 @@ def claim_contractor_booking_access(
         or (
             existing_contractor.password_hash is None
             and existing_contractor.email_verified_at is None
+            and not existing_contractor.is_verified
         )
     )
     same_email = bool(existing_email and existing_email == current_email)

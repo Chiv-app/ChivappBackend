@@ -354,32 +354,6 @@ MIGRATION_STATEMENTS = [
     "ALTER TABLE booking ADD COLUMN IF NOT EXISTS platform_fee_amount NUMERIC",
     "ALTER TABLE booking ADD COLUMN IF NOT EXISTS first_booking_promo_applied BOOLEAN NOT NULL DEFAULT false",
     "ALTER TABLE booking ADD COLUMN IF NOT EXISTS payment_mode VARCHAR NOT NULL DEFAULT 'platform'",
-    """
-    UPDATE booking
-    SET payment_mode = 'direct'
-    WHERE payment_mode = 'platform'
-      AND first_booking_promo_applied = false
-      AND platform_fee_amount = 0
-      AND (platform_fee_percent IS NULL OR platform_fee_percent = 0)
-      AND status <> 'requested'
-      AND NOT EXISTS (
-          SELECT 1 FROM payment p WHERE p.booking_id = booking.id
-      )
-      AND (
-          EXISTS (
-              SELECT 1 FROM contract c
-              WHERE c.booking_id = booking.id
-                AND c.context->>'__already_paid_external__' = 'true'
-          )
-          OR EXISTS (
-              SELECT 1 FROM booking_link bl
-              WHERE bl.booking_id = booking.id
-                AND bl.draft_data->>'payment_mode' = 'direct'
-          )
-          OR COALESCE(musician_quote_notes, '') ILIKE '%adelanto%'
-          OR COALESCE(musician_quote_notes, '') ILIKE '%monto abonado%'
-      )
-    """,
     "ALTER TABLE booking_complaint ADD COLUMN IF NOT EXISTS refund_status VARCHAR NOT NULL DEFAULT 'none'",
     "ALTER TABLE booking_complaint ADD COLUMN IF NOT EXISTS refund_evidence_url VARCHAR",
     "ALTER TABLE booking_complaint ADD COLUMN IF NOT EXISTS refund_sent_at TIMESTAMP",
@@ -855,6 +829,32 @@ ASSISTANT_ENSEMBLE_DEFAULT_STATEMENTS = [
     "ALTER TABLE booking_link ADD COLUMN IF NOT EXISTS current_step INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE booking_link ADD COLUMN IF NOT EXISTS max_step_reached INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE booking_link ADD COLUMN IF NOT EXISTS draft_data JSONB NOT NULL DEFAULT '{}'::jsonb",
+    """
+    UPDATE booking
+    SET payment_mode = 'direct'
+    WHERE payment_mode = 'platform'
+      AND first_booking_promo_applied = false
+      AND platform_fee_amount = 0
+      AND (platform_fee_percent IS NULL OR platform_fee_percent = 0)
+      AND status <> 'requested'
+      AND NOT EXISTS (
+          SELECT 1 FROM payment p WHERE p.booking_id = booking.id
+      )
+      AND (
+          EXISTS (
+              SELECT 1 FROM contract c
+              WHERE c.booking_id = booking.id
+                AND c.context->>'__already_paid_external__' = 'true'
+          )
+          OR EXISTS (
+              SELECT 1 FROM booking_link bl
+              WHERE bl.booking_id = booking.id
+                AND bl.draft_data->>'payment_mode' = 'direct'
+          )
+          OR COALESCE(musician_quote_notes, '') ILIKE '%adelanto%'
+          OR COALESCE(musician_quote_notes, '') ILIKE '%monto abonado%'
+      )
+    """,
     "ALTER TABLE assistant_platform_settings ADD COLUMN IF NOT EXISTS monthly_sim_calls_per_musician INTEGER NOT NULL DEFAULT 60",
     "ALTER TABLE assistant_platform_settings ADD COLUMN IF NOT EXISTS max_messages_per_contact_per_hour INTEGER NOT NULL DEFAULT 20",
     "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS ai_calls_limit_override INTEGER",

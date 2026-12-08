@@ -143,6 +143,7 @@ def _booking_admin_out(booking: Booking) -> AdminBookingOut:
         location_address=booking.location_address,
         location_city=booking.location_city,
         price_agreed=booking.price_agreed,
+        payment_mode=getattr(booking, "payment_mode", "platform") or "platform",
         share_enabled=bool(booking.share_enabled),
         change_requested_by=booking.change_requested_by,
         musician_id=booking.musician_id,

@@ -744,6 +744,11 @@ def create_mercadopago_preference(
     if not booking:
         raise HTTPException(404, detail="Reserva no encontrada")
     assert_booking_contractor_owner(db, booking, current_user)
+    if getattr(booking, "payment_mode", "platform") == "direct":
+        raise HTTPException(
+            400,
+            detail="Esta reserva es de pago directo fuera de plataforma. Confirma el acuerdo directamente sin pasarela.",
+        )
     from app.services.booking_lifecycle import expire_stale_quote_bookings
 
     if expire_stale_quote_bookings(db, [booking]):
@@ -924,6 +929,11 @@ def process_mercadopago_direct_payment(
     if not booking:
         raise HTTPException(404, detail="Reserva no encontrada")
     assert_booking_contractor_owner(db, booking, current_user)
+    if getattr(booking, "payment_mode", "platform") == "direct":
+        raise HTTPException(
+            400,
+            detail="Esta reserva es de pago directo fuera de plataforma. Confirma el acuerdo directamente sin pasarela.",
+        )
     from app.services.booking_lifecycle import expire_stale_quote_bookings
 
     if expire_stale_quote_bookings(db, [booking]):

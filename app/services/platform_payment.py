@@ -107,9 +107,8 @@ def is_contractor_eligible_for_first_booking_promo(
         )
     )
     is_platform_booking = or_(
+        Booking.payment_mode != "direct",
         Booking.first_booking_promo_applied.is_(True),
-        Booking.platform_fee_amount > 0,
-        Booking.platform_fee_percent > 0,
         has_paid_payment,
     )
     consumed_statuses = (
@@ -159,6 +158,14 @@ def sync_booking_platform_fee(
     otherwise refresh percent from admin settings (new quotes / price writes).
     Otherwise keep the stored promo/percent snapshot and only recompute the amount.
     """
+    if getattr(booking, "payment_mode", "platform") == "direct":
+        booking.first_booking_promo_applied = False
+        booking.platform_fee_percent = Decimal("0.00")
+        booking.platform_fee_amount = (
+            Decimal("0.00") if booking.price_agreed is not None else None
+        )
+        return
+
     if use_current_settings and db is not None and booking.contractor_id is not None:
         eligible = is_contractor_eligible_for_first_booking_promo(
             db,

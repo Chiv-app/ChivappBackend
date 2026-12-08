@@ -845,6 +845,7 @@ def checkout_booking_link(
             or (
                 existing_user.password_hash is None
                 and existing_user.email_verified_at is None
+                and not existing_user.is_verified
             )
         )
         can_reuse_direct = (
@@ -865,14 +866,10 @@ def checkout_booking_link(
                     detail="Este link de pago ya está siendo procesado por otro cliente.",
                 )
             reuse_existing = True
-        elif existing_booking.status in (
-            BookingStatus.payment_retained,
-            BookingStatus.payment_released,
-            BookingStatus.completed,
-        ):
+        elif existing_booking.status != BookingStatus.cancelled:
             raise HTTPException(
                 status_code=409,
-                detail="La reserva vinculada a este enlace ya fue confirmada.",
+                detail="La reserva vinculada a este enlace ya fue confirmada o está en curso.",
             )
 
     effective_end = payload.end_time or link.end_time
@@ -1050,10 +1047,7 @@ def checkout_booking_link(
             }
     except ValueError as e:
         db.rollback()
-        error_msg = str(e)
-        if "Configura tu firma digital" in error_msg:
-            error_msg = "El músico aún no ha configurado su firma digital obligatoria. Por favor contáctalo para que pueda recibir reservas."
-        raise HTTPException(status_code=400, detail=error_msg)
+        raise HTTPException(status_code=400, detail=str(e))
     
     db.commit()
     
@@ -1091,6 +1085,34 @@ def switch_booking_link_mode(
         raise HTTPException(status_code=403, detail="No autorizado.")
     if link.status == BookingLinkStatus.completed:
         raise HTTPException(status_code=400, detail="Este link ya fue completado.")
+
+    existing_booking = db.get(Booking, link.booking_id) if link.booking_id else None
+    if existing_booking:
+        if existing_booking.status == BookingStatus.cancelled:
+            raise HTTPException(
+                status_code=400,
+                detail="No se puede cambiar la modalidad de un link cuya reserva fue cancelada.",
+            )
+        if existing_booking.status not in (
+            BookingStatus.accepted,
+            BookingStatus.contract_pending,
+            BookingStatus.contract_signed,
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Solo puedes cambiar la modalidad antes de que la reserva sea pagada o confirmada.",
+            )
+        from decimal import Decimal
+        from app.services.platform_payment import sync_booking_platform_fee
+
+        if payload.payment_mode == "direct":
+            existing_booking.payment_mode = "direct"
+            existing_booking.first_booking_promo_applied = False
+            existing_booking.platform_fee_percent = Decimal("0.00")
+            existing_booking.platform_fee_amount = Decimal("0.00")
+        else:
+            existing_booking.payment_mode = "platform"
+            sync_booking_platform_fee(db, existing_booking, use_current_settings=True)
 
     draft = dict(link.draft_data or {})
     draft["payment_mode"] = payload.payment_mode

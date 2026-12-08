@@ -1306,11 +1306,16 @@ def complete_booking(
     )
     is_external_musician_booking = bool(
         not has_custody_payment
-        and booking.platform_fee_amount is not None
-        and Decimal(str(booking.platform_fee_amount)) == Decimal("0.00")
-        and contract_row is not None
-        and isinstance(contract_row.context, dict)
-        and contract_row.context.get("__already_paid_external__") is True
+        and (
+            getattr(booking, "payment_mode", "platform") == "direct"
+            or (
+                booking.platform_fee_amount is not None
+                and Decimal(str(booking.platform_fee_amount)) == Decimal("0.00")
+                and contract_row is not None
+                and isinstance(contract_row.context, dict)
+                and contract_row.context.get("__already_paid_external__") is True
+            )
+        )
         and current_user.role == UserRole.musician
     )
     grace_expired = is_review_grace_period_expired(booking)
