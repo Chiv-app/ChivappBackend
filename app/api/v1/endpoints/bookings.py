@@ -44,11 +44,13 @@ from app.schemas.booking import (
     BookingAcceptQuote,
     BookingBatchCreate,
     BookingCreate,
+    BookingDirectConfirm,
     BookingOut,
     BookingQuote,
     BookingReject,
     BookingReopenQuote,
     BookingRequestedRepertoireUpdate,
+    BookingSwitchPaymentMode,
     BookingUpdate,
     MusicianBookingCreate,
     BookingCalendarSyncRequest,
@@ -806,7 +808,12 @@ def quote_booking(
 
     from app.services.platform_payment import sync_booking_platform_fee
 
-    sync_booking_platform_fee(db, booking, use_current_settings=True)
+    if payload.payment_mode == "direct":
+        booking.first_booking_promo_applied = False
+        booking.platform_fee_percent = Decimal("0.00")
+        booking.platform_fee_amount = Decimal("0.00")
+    else:
+        sync_booking_platform_fee(db, booking, use_current_settings=True)
 
     if payload.location_address:
         booking.location_address = payload.location_address
@@ -850,6 +857,144 @@ def quote_booking(
     from app.services.booking_notifications import mark_booking_notifications_read
 
     mark_booking_notifications_read(db, user_id=current_user.id, booking_id=booking.id)
+    db.commit()
+    db.refresh(booking)
+    return booking
+
+
+@router.post("/{booking_id}/switch-payment-mode", response_model=BookingOut)
+def switch_booking_payment_mode(
+    booking_id: str,
+    payload: BookingSwitchPaymentMode,
+    current_user: User = Depends(deps.get_current_user),
+    db: Session = Depends(deps.get_db),
+):
+    """Permite al músico cambiar una reserva aún no pagada entre cobro por Chivapp y pago por otra vía (0% comisión)."""
+    booking = get_booking_or_404(db, booking_id)
+    assert_booking_musician_owner(db, booking, current_user)
+
+    if booking.status not in (
+        BookingStatus.accepted,
+        BookingStatus.contract_pending,
+        BookingStatus.contract_signed,
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Solo puedes cambiar la modalidad de pago antes de que la reserva sea pagada o confirmada.",
+        )
+
+    if payload.payment_mode == "direct":
+        booking.first_booking_promo_applied = False
+        booking.platform_fee_percent = Decimal("0.00")
+        booking.platform_fee_amount = Decimal("0.00")
+    else:
+        sync_booking_platform_fee(db, booking, use_current_settings=True)
+
+    db.commit()
+    db.refresh(booking)
+    return booking
+
+
+@router.post("/{booking_id}/confirm-direct", response_model=BookingOut)
+def confirm_direct_booking(
+    booking_id: str,
+    payload: BookingDirectConfirm,
+    request: Request,
+    current_user: User = Depends(deps.get_current_user),
+    db: Session = Depends(deps.get_db),
+):
+    """Permite al contratista completar datos restantes y firmar una reserva en modalidad de pago por otra vía (sin Mercado Pago)."""
+    booking = get_booking_or_404(db, booking_id)
+    contractor = assert_booking_contractor_owner(db, booking, current_user)
+
+    if booking.status not in (
+        BookingStatus.accepted,
+        BookingStatus.contract_pending,
+        BookingStatus.contract_signed,
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Esta reserva no está pendiente de confirmación directa.",
+        )
+
+    is_direct_mode = bool(
+        not getattr(booking, "first_booking_promo_applied", False)
+        and booking.platform_fee_amount is not None
+        and Decimal(str(booking.platform_fee_amount)) == Decimal("0.00")
+        and (
+            booking.platform_fee_percent is None
+            or Decimal(str(booking.platform_fee_percent)) == Decimal("0.00")
+        )
+    )
+    if not is_direct_mode:
+        raise HTTPException(
+            status_code=400,
+            detail="Esta reserva requiere pago en plataforma. El músico debe habilitar pago por otra vía primero.",
+        )
+
+    if not payload.accept_terms:
+        raise HTTPException(
+            status_code=400,
+            detail="Debes aceptar el contrato digital para confirmar la reserva.",
+        )
+
+    # Persistir lo que ya tenía la reserva y completar únicamente los datos restantes provistos.
+    if payload.location_address and payload.location_address.strip():
+        booking.location_address = payload.location_address.strip()
+    if payload.location_city and payload.location_city.strip():
+        booking.location_city = payload.location_city.strip()
+    if payload.location_reference and payload.location_reference.strip():
+        booking.location_reference = payload.location_reference.strip()
+    if payload.event_description is not None and payload.event_description.strip():
+        booking.event_description = payload.event_description.strip()
+
+    musician = (
+        db.query(MusicianProfile)
+        .filter(MusicianProfile.id == booking.musician_id)
+        .first()
+    )
+    if not musician:
+        raise HTTPException(404, "Músico no encontrado")
+
+    musician_user = _load_musician_user(db, musician)
+
+    contract = db.query(Contract).filter(Contract.booking_id == booking.id).first()
+    if not contract and musician_user:
+        contract = create_booking_contract(
+            db,
+            booking,
+            musician=musician,
+            musician_user=musician_user,
+            contractor=contractor,
+            contractor_user=current_user,
+        )
+        db.flush()
+
+    if contract:
+        contract.contractor_signed = True
+        if payload.signature_image_url and payload.signature_image_url.strip():
+            contract.contractor_signature_url = payload.signature_image_url.strip()
+        contract.contractor_sign_timestamp = datetime.utcnow()
+        client_ip = request.client.host if request.client else None
+        if client_ip:
+            contract.contractor_sign_ip = client_ip
+        ctx = dict(contract.context or {})
+        ctx["__already_paid_external__"] = True
+        contract.context = ctx
+
+    booking.status = BookingStatus.payment_retained
+
+    from app.services.booking_notifications import (
+        mark_booking_notifications_read,
+        notify_booking_confirmed,
+    )
+    from app.services.booking_share import ensure_booking_share_enabled
+
+    ensure_booking_share_enabled(booking)
+    mark_booking_notifications_read(db, user_id=current_user.id, booking_id=booking.id)
+    if musician_user:
+        notify_booking_confirmed(db, musician_user, str(booking.id), current_user)
+
     db.commit()
     db.refresh(booking)
     return booking

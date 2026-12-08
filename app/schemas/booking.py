@@ -249,6 +249,22 @@ class BookingQuote(BaseModel):
     location_address: str | None = Field(default=None, max_length=255)
     location_city: str | None = Field(default=None, max_length=120)
     location_reference: str | None = Field(default=None, max_length=255)
+    payment_mode: str = Field(default="platform", pattern="^(platform|direct)$")
+
+
+class BookingSwitchPaymentMode(BaseModel):
+    payment_mode: str = Field(pattern="^(platform|direct)$")
+
+
+class BookingDirectConfirm(BaseModel):
+    """Confirmación directa del contratista (sin Mercado Pago) cuando el músico habilitó pago por otra vía."""
+    accept_terms: bool = True
+    signature_image_url: str | None = Field(default=None, max_length=1024)
+    contract_body_sha256: str | None = Field(default=None, max_length=64)
+    location_address: str | None = Field(default=None, max_length=255)
+    location_city: str | None = Field(default=None, max_length=120)
+    location_reference: str | None = Field(default=None, max_length=255)
+    event_description: str | None = Field(default=None, max_length=2000)
 
 
 class BookingReject(BaseModel):
