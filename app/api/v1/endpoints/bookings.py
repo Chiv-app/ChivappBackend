@@ -555,6 +555,18 @@ def list_bookings(
         from app.services.booking_lifecycle import expire_stale_quote_bookings
 
         contractor = get_contractor_profile_or_400(db, current_user)
+        stale_candidates = (
+            db.query(Booking)
+            .filter(
+                Booking.contractor_id == contractor.id,
+                Booking.status.in_(
+                    [BookingStatus.accepted, BookingStatus.contract_pending]
+                ),
+            )
+            .all()
+        )
+        expire_stale_quote_bookings(db, stale_candidates)
+
         q = (
             db.query(Booking)
             .options(*booking_parties_load_options())
@@ -570,7 +582,6 @@ def list_bookings(
         if limit is not None:
             q = q.limit(limit)
         bookings = q.all()
-        expire_stale_quote_bookings(db, bookings)
         fee_pct = (
             _preview_requested_fee_percent(db)
             if any(
@@ -898,8 +909,29 @@ def confirm_direct_booking(
     db: Session = Depends(deps.get_db),
 ):
     """Permite al contratista completar datos restantes y firmar una reserva en modalidad de pago por otra vía (sin Mercado Pago)."""
-    booking = get_booking_or_404(db, booking_id)
+    from app.core.limiter import get_client_ip
+    from app.models.booking_link import BookingLink, BookingLinkStatus
+    from app.services.availability_match import assert_musician_available
+    from app.services.booking_lifecycle import expire_stale_quote_bookings
+    from app.services.uploads import assert_private_upload_owned, save_data_url_upload
+
+    booking_uuid = parse_uuid(booking_id)
+    booking = (
+        db.query(Booking)
+        .filter(Booking.id == booking_uuid)
+        .with_for_update()
+        .first()
+    )
+    if not booking:
+        raise HTTPException(status_code=404, detail="Reserva no encontrada.")
     contractor = assert_booking_contractor_owner(db, booking, current_user)
+
+    expire_stale_quote_bookings(db, [booking], commit=True)
+    if booking.status == BookingStatus.cancelled:
+        raise HTTPException(
+            status_code=400,
+            detail="Esta cotización expiró por superar las 48 horas sin confirmación.",
+        )
 
     if booking.status not in (
         BookingStatus.accepted,
@@ -909,6 +941,12 @@ def confirm_direct_booking(
         raise HTTPException(
             status_code=400,
             detail="Esta reserva no está pendiente de confirmación directa.",
+        )
+
+    if not is_pre_event(booking):
+        raise HTTPException(
+            status_code=400,
+            detail="No puedes confirmar una reserva cuya fecha y hora ya pasaron.",
         )
 
     is_direct_mode = bool(
@@ -945,10 +983,38 @@ def confirm_direct_booking(
     musician = (
         db.query(MusicianProfile)
         .filter(MusicianProfile.id == booking.musician_id)
+        .with_for_update()
         .first()
     )
     if not musician:
         raise HTTPException(404, "Músico no encontrado")
+
+    assert_musician_available(
+        db,
+        musician.id,
+        booking.event_date,
+        booking.start_time,
+        end_time=booking.end_time,
+        exclude_booking_id=booking.id,
+    )
+
+    saved_sig_url = (
+        payload.signature_image_url.strip()
+        if payload.signature_image_url and payload.signature_image_url.strip()
+        else None
+    )
+    if saved_sig_url and saved_sig_url.startswith("data:image/"):
+        try:
+            saved_sig_url = save_data_url_upload(
+                saved_sig_url,
+                private=True,
+                owner_id=current_user.id,
+                db=db,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+    elif saved_sig_url:
+        assert_private_upload_owned(db, saved_sig_url, current_user.id, "firma")
 
     musician_user = _load_musician_user(db, musician)
 
@@ -966,10 +1032,10 @@ def confirm_direct_booking(
 
     if contract:
         contract.contractor_signed = True
-        if payload.signature_image_url and payload.signature_image_url.strip():
-            contract.contractor_signature_url = payload.signature_image_url.strip()
+        if saved_sig_url:
+            contract.contractor_signature_url = saved_sig_url
         contract.contractor_sign_timestamp = datetime.utcnow()
-        client_ip = request.client.host if request.client else None
+        client_ip = get_client_ip(request)
         if client_ip:
             contract.contractor_sign_ip = client_ip
         ctx = dict(contract.context or {})
@@ -977,6 +1043,16 @@ def confirm_direct_booking(
         contract.context = ctx
 
     booking.status = BookingStatus.payment_retained
+
+    for bl in (
+        db.query(BookingLink)
+        .filter(
+            BookingLink.booking_id == booking.id,
+            BookingLink.status == BookingLinkStatus.active,
+        )
+        .all()
+    ):
+        bl.status = BookingLinkStatus.completed
 
     from app.services.booking_notifications import (
         mark_booking_notifications_read,
@@ -1535,7 +1611,16 @@ def create_contractor_booking_access_link(
         {"bid": str(booking.id)},
         minutes=60 * 24 * 30,
     )
-    contractor = db.get(User, booking.contractor_id) if booking.contractor_id else None
+    contractor_profile = (
+        db.get(ContractorProfile, booking.contractor_id)
+        if booking.contractor_id
+        else None
+    )
+    contractor = (
+        db.get(User, contractor_profile.user_id)
+        if contractor_profile and contractor_profile.user_id
+        else None
+    )
     return {
         "token": token,
         "path": f"/booking-access/{token}",
@@ -1560,11 +1645,21 @@ def preview_contractor_booking_access(
     if booking.status == BookingStatus.cancelled:
         raise HTTPException(status_code=410, detail="Esta reserva fue cancelada.")
 
-    contractor = db.get(User, booking.contractor_id) if booking.contractor_id else None
+    contractor_profile = (
+        db.get(ContractorProfile, booking.contractor_id)
+        if booking.contractor_id
+        else None
+    )
+    contractor = (
+        db.get(User, contractor_profile.user_id)
+        if contractor_profile and contractor_profile.user_id
+        else None
+    )
     raw_email = (contractor.email or "").strip() if contractor else ""
     lower_email = raw_email.lower()
     is_placeholder_email = (
         not lower_email
+        or lower_email.endswith("@guest.local")
         or lower_email.endswith("@guest.chivapp.local")
         or lower_email.endswith("@walkin.chivapp.local")
     )
@@ -1620,15 +1715,23 @@ def claim_contractor_booking_access(
     if booking.status == BookingStatus.cancelled:
         raise HTTPException(status_code=410, detail="Esta reserva fue cancelada.")
 
-    if booking.contractor_id == current_user.id:
+    claiming_profile = get_or_create_contractor_profile(db, current_user)
+    if booking.contractor_id == claiming_profile.id:
         return {
             "booking_id": str(booking.id),
             "claimed": False,
             "needs_onboarding": not bool(current_user.is_verified),
         }
 
+    existing_profile = (
+        db.get(ContractorProfile, booking.contractor_id)
+        if booking.contractor_id
+        else None
+    )
     existing_contractor = (
-        db.get(User, booking.contractor_id) if booking.contractor_id else None
+        db.get(User, existing_profile.user_id)
+        if existing_profile and existing_profile.user_id
+        else None
     )
     existing_email = (
         (existing_contractor.email or "").strip().lower() if existing_contractor else ""
@@ -1638,6 +1741,7 @@ def claim_contractor_booking_access(
     is_placeholder = (
         existing_contractor is None
         or not existing_email
+        or existing_email.endswith("@guest.local")
         or existing_email.endswith("@guest.chivapp.local")
         or existing_email.endswith("@walkin.chivapp.local")
         or (
@@ -1653,7 +1757,7 @@ def claim_contractor_booking_access(
             detail="Esta reserva ya está vinculada a otra cuenta de contratista. Inicia sesión con el correo registrado en la reserva.",
         )
 
-    booking.contractor_id = current_user.id
+    booking.contractor_id = claiming_profile.id
     db.commit()
     return {
         "booking_id": str(booking.id),

@@ -129,6 +129,7 @@ def compute_musician_earnings(
     current_user: User,
     *,
     require_verified: bool = True,
+    commit_expirations: bool = True,
 ) -> MusicianEarningsSummary:
     if current_user.role != UserRole.musician:
         raise HTTPException(403, "Solo los músicos pueden ver sus ingresos")
@@ -157,7 +158,7 @@ def compute_musician_earnings(
         is_review_grace_period_expired,
     )
 
-    expire_stale_quote_bookings(db, bookings)
+    expire_stale_quote_bookings(db, bookings, commit=commit_expirations)
     booking_by_id = {booking.id: booking for booking in bookings}
 
     review_rows = (
@@ -1389,7 +1390,12 @@ def request_payout(
         .first()
     )
 
-    summary = get_musician_earnings(current_user=current_user, db=db)
+    summary = compute_musician_earnings(
+        db=db,
+        current_user=current_user,
+        require_verified=True,
+        commit_expirations=False,
+    )
 
     eligible_debts = [
         d

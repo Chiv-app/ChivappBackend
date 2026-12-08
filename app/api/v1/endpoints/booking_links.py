@@ -13,6 +13,7 @@ from app.api.v1.endpoints.auth import (
 from app.services.availability_match import assert_musician_available
 from app.services.musician_profiles import resolve_active_profile
 from app.services.booking_contract import create_booking_contract
+from app.services.booking_lifecycle import expire_stale_booking_links
 from app.services.email.auth_emails import send_email_verification
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_
@@ -107,6 +108,18 @@ def create_booking_link(
         target_booking = db.get(Booking, payload.booking_id)
         if not target_booking or target_booking.musician_id != musician_profile.id:
             raise HTTPException(status_code=404, detail="Reserva vinculada no encontrada.")
+        allowed_statuses = (
+            BookingStatus.accepted,
+            BookingStatus.contract_pending,
+            BookingStatus.contract_signed,
+        )
+        if (payload.payment_mode or "platform") == "direct":
+            allowed_statuses = allowed_statuses + (BookingStatus.payment_retained,)
+        if target_booking.status not in allowed_statuses:
+            raise HTTPException(
+                status_code=400,
+                detail="No se puede crear un enlace para una reserva en este estado.",
+            )
 
     initial_draft = {
         "payment_mode": payload.payment_mode or "platform",
@@ -193,7 +206,8 @@ def get_my_booking_links(
     links = db.query(BookingLink).filter(
         BookingLink.musician.has(user_id=current_user.id)
     ).order_by(BookingLink.created_at.desc()).all()
-    
+
+    expire_stale_booking_links(db, links, commit=True)
     return links
 
 @router.get("/{token}", response_model=BookingLinkPublicOut)
@@ -217,7 +231,8 @@ def get_booking_link(
         if effective_status == BookingLinkStatus.active:
             effective_status = BookingLinkStatus.expired
 
-    # Si el link tiene una reserva vinculada que fue cancelada, tratar el link como expirado.
+    # Si el link tiene una reserva vinculada que fue cancelada, tratar el link como expirado
+    # sin mutar el estado en BD en un GET público (BUG-35).
     if link.booking_id:
         existing_booking = db.get(Booking, link.booking_id)
         if existing_booking and existing_booking.status == BookingStatus.cancelled:
@@ -231,9 +246,9 @@ def get_booking_link(
                 BookingStatus.contract_pending,
                 BookingStatus.contract_signed,
             )
+            and (not link.expires_at or link.expires_at >= datetime.utcnow())
         ):
-            if not link.expires_at or link.expires_at >= datetime.utcnow():
-                effective_status = BookingLinkStatus.active
+            effective_status = BookingLinkStatus.active
 
     if effective_status == BookingLinkStatus.expired:
         raise HTTPException(status_code=400, detail="Este link de pago ha expirado.")
@@ -447,8 +462,7 @@ def update_booking_link_progress(
         raise HTTPException(status_code=404, detail="Link de pago no encontrado.")
 
     now = datetime.utcnow()
-    if link.expires_at and link.expires_at < now and link.status == BookingLinkStatus.active:
-        raise HTTPException(status_code=400, detail="Este link de pago ha expirado.")
+    expire_stale_booking_links(db, [link], commit=True)
     if link.status == BookingLinkStatus.expired:
         raise HTTPException(status_code=400, detail="Este link de pago ha expirado.")
 
@@ -526,7 +540,8 @@ def check_identity(
     if not link:
         raise HTTPException(status_code=404, detail="Link no encontrado.")
     _assert_musician_eligible_for_link(link.musician, for_owner=False)
-    if link.expires_at and link.expires_at < datetime.utcnow():
+    expire_stale_booking_links(db, [link], commit=True)
+    if link.status == BookingLinkStatus.expired:
         raise HTTPException(status_code=400, detail="Este link de pago ha expirado.")
     if link.status != BookingLinkStatus.active:
         raise HTTPException(status_code=400, detail="Este link de pago ya no está activo.")
@@ -569,7 +584,8 @@ def send_identity_otp(
     if not link:
         raise HTTPException(status_code=404, detail="Link no encontrado.")
     _assert_musician_eligible_for_link(link.musician, for_owner=False)
-    if link.expires_at and link.expires_at < datetime.utcnow():
+    expire_stale_booking_links(db, [link], commit=True)
+    if link.status == BookingLinkStatus.expired:
         raise HTTPException(status_code=400, detail="Este link de pago ha expirado.")
     if link.status != BookingLinkStatus.active:
         raise HTTPException(status_code=400, detail="Este link de pago ya no está activo.")
@@ -806,19 +822,72 @@ def checkout_booking_link(
                 db.flush()
 
     reuse_existing = False
-    if existing_booking and (booking_is_unpaid or is_direct_mode):
-        if not is_direct_mode and existing_booking.contractor_id != contractor.id:
+    if existing_booking:
+        existing_profile = (
+            db.get(ContractorProfile, existing_booking.contractor_id)
+            if existing_booking.contractor_id
+            else None
+        )
+        existing_user = (
+            db.get(User, existing_profile.user_id)
+            if existing_profile and existing_profile.user_id
+            else None
+        )
+        existing_email = (
+            (existing_user.email or "").strip().lower() if existing_user else ""
+        )
+        is_placeholder_owner = (
+            existing_user is None
+            or not existing_email
+            or existing_email.endswith("@guest.local")
+            or existing_email.endswith("@guest.chivapp.local")
+            or existing_email.endswith("@walkin.chivapp.local")
+            or (
+                existing_user.password_hash is None
+                and existing_user.email_verified_at is None
+            )
+        )
+        can_reuse_direct = (
+            is_direct_mode
+            and existing_booking.status == BookingStatus.payment_retained
+            and (
+                existing_booking.contractor_id == contractor.id
+                or is_placeholder_owner
+            )
+        )
+        if booking_is_unpaid or can_reuse_direct:
+            if (
+                existing_booking.contractor_id != contractor.id
+                and not is_placeholder_owner
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Este link de pago ya está siendo procesado por otro cliente.",
+                )
+            reuse_existing = True
+        elif existing_booking.status in (
+            BookingStatus.payment_retained,
+            BookingStatus.payment_released,
+            BookingStatus.completed,
+        ):
             raise HTTPException(
                 status_code=409,
-                detail="Este link de pago ya está siendo procesado por otro cliente.",
+                detail="La reserva vinculada a este enlace ya fue confirmada.",
             )
-        reuse_existing = True
+
+    effective_end = payload.end_time or link.end_time
+
+    # Lock musician row to serialize concurrent availability checks.
+    db.query(MusicianProfile).filter(
+        MusicianProfile.id == link.musician_id
+    ).with_for_update().first()
 
     assert_musician_available(
         db,
         link.musician_id,
         effective_date,
         effective_start,
+        end_time=effective_end,
         exclude_booking_id=existing_booking.id if reuse_existing else None,
     )
 
@@ -842,7 +911,6 @@ def checkout_booking_link(
     elif saved_sig_url:
         assert_private_upload_owned(db, saved_sig_url, user.id, "firma")
     
-    effective_end = payload.end_time or link.end_time
     effective_description = (
         payload.event_description.strip()
         if payload.event_description and payload.event_description.strip()
@@ -1029,7 +1097,9 @@ def switch_booking_link_mode(
             float(payload.advance_amount) if payload.advance_amount > 0 else None
         )
     link.draft_data = draft
-    if link.status == BookingLinkStatus.expired:
+    if link.status == BookingLinkStatus.expired or (
+        link.expires_at is not None and link.expires_at < datetime.utcnow()
+    ):
         link.status = BookingLinkStatus.active
         link.expires_at = datetime.utcnow() + timedelta(hours=24)
     db.commit()

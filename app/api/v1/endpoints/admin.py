@@ -3029,6 +3029,7 @@ def process_admin_payout_request(
             current_user=musician.user,
             db=db,
             require_verified=False,
+            commit_expirations=False,
         )
         for d in earnings.debts:
             if d.debt_state == "payable":
@@ -3077,8 +3078,8 @@ def process_admin_payout_request(
             f"El monto elegible de las reservas vinculadas (S/ {net_target_total:.2f}) ya no coincide con el monto solicitado (S/ {req_amount_dec:.2f}). Rechaza esta solicitud para que el músico genere una nueva.",
         )
 
-    for b_id in target_booking_ids:
-        b_row = db.get(Booking, b_id)
+    for b_id in sorted(target_booking_ids, key=str):
+        b_row = db.get(Booking, b_id, with_for_update=True)
         if b_row and b_row.status not in {BookingStatus.completed, BookingStatus.cancelled}:
             b_row.status = BookingStatus.completed
         try:
@@ -3215,5 +3216,84 @@ def list_admin_audit_logs(
         .all()
     )
     return [AdminAuditLogOut.model_validate(row, from_attributes=True) for row in rows]
+
+
+@router.post("/maintenance/sweep")
+def run_maintenance_sweep(
+    _: User = Depends(deps.get_current_admin),
+    db: Session = Depends(deps.get_db),
+):
+    """Barrido idempotente de estados vencidos:
+    1) Expira BookingLinks activos pasados de expires_at o con reserva cancelada.
+    2) Cancela cotizaciones >48h sin confirmación ni pago retenido.
+    3) Promueve a completed reservas cuyo periodo de gracia post-evento (>24h) venció sin reclamo pendiente.
+    """
+    from app.models.booking_link import BookingLink, BookingLinkStatus
+    from app.services.booking_lifecycle import (
+        expire_stale_booking_links,
+        expire_stale_quote_bookings,
+        is_review_grace_period_expired,
+    )
+    from app.services.booking_share import disable_booking_share
+
+    active_links = (
+        db.query(BookingLink)
+        .filter(BookingLink.status == BookingLinkStatus.active)
+        .all()
+    )
+    expired_links = expire_stale_booking_links(db, active_links, commit=False)
+
+    quote_candidates = (
+        db.query(Booking)
+        .filter(
+            Booking.status.in_(
+                [BookingStatus.accepted, BookingStatus.contract_pending]
+            )
+        )
+        .all()
+    )
+    expired_quotes = expire_stale_quote_bookings(db, quote_candidates, commit=False)
+
+    post_event_candidates = (
+        db.query(Booking)
+        .filter(
+            Booking.status.in_(
+                [
+                    BookingStatus.payment_retained,
+                    BookingStatus.in_progress,
+                    BookingStatus.payment_released,
+                ]
+            )
+        )
+        .all()
+    )
+    grace_expired = [
+        b for b in post_event_candidates if is_review_grace_period_expired(b)
+    ]
+    completed_count = 0
+    if grace_expired:
+        grace_ids = [b.id for b in grace_expired]
+        unsettled_ids = {
+            row[0]
+            for row in db.query(BookingComplaint.booking_id)
+            .filter(
+                BookingComplaint.booking_id.in_(grace_ids),
+                BookingComplaint.status != BookingComplaintStatus.settled,
+            )
+            .all()
+        }
+        for booking in grace_expired:
+            if booking.id in unsettled_ids:
+                continue
+            booking.status = BookingStatus.completed
+            disable_booking_share(booking)
+            completed_count += 1
+
+    db.commit()
+    return {
+        "expired_links": len(expired_links),
+        "expired_quotes": len(expired_quotes),
+        "completed_bookings": completed_count,
+    }
 
 

@@ -228,8 +228,10 @@ def settlement_state_for_booking(
     return "settled"
 
 
-def _chargeback_debt_payments(db: Session, musician_id) -> list[Payment]:
-    return (
+def _chargeback_debt_payments(
+    db: Session, musician_id, *, for_update: bool = False
+) -> list[Payment]:
+    q = (
         db.query(Payment)
         .join(Booking, Booking.id == Payment.booking_id)
         .filter(
@@ -238,8 +240,10 @@ def _chargeback_debt_payments(db: Session, musician_id) -> list[Payment]:
             Payment.payment_type.is_distinct_from("refund"),
         )
         .order_by(Payment.created_at.asc())
-        .all()
     )
+    if for_update:
+        q = q.with_for_update()
+    return q.all()
 
 
 def outstanding_musician_chargeback_debt(db: Session, musician_id) -> Decimal:
@@ -310,7 +314,7 @@ def deduct_musician_chargeback_debt(
     if not musician_id or max_deduction <= Decimal("0.00"):
         return Decimal("0.00")
 
-    debt_payments = _chargeback_debt_payments(db, musician_id)
+    debt_payments = _chargeback_debt_payments(db, musician_id, for_update=True)
     total_deducted = Decimal("0.00")
     remaining_budget = max_deduction
     for dp in debt_payments:
@@ -356,6 +360,8 @@ def release_retained_payments(
             Payment.booking_id == booking_id,
             Payment.status == PaymentStatus.retained,
         )
+        .order_by(Payment.id.asc())
+        .with_for_update()
         .all()
     )
     for payment in payments:

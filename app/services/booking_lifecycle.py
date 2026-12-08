@@ -271,3 +271,51 @@ def expire_stale_quote_bookings(
                 db.refresh(b)
 
     return expired
+
+
+def expire_stale_booking_links(
+    db: Session,
+    links: list,
+    *,
+    commit: bool = True,
+) -> list:
+    """Persiste status=expired en links activos cuyo expires_at ya pasó o cuya reserva fue cancelada."""
+    from app.models.booking_link import BookingLinkStatus
+
+    if not links:
+        return []
+
+    now = datetime.utcnow()
+    linked_booking_ids = [bl.booking_id for bl in links if bl.booking_id is not None]
+    cancelled_booking_ids: set = set()
+    if linked_booking_ids:
+        cancelled_booking_ids = {
+            row[0]
+            for row in db.query(Booking.id)
+            .filter(
+                Booking.id.in_(linked_booking_ids),
+                Booking.status == BookingStatus.cancelled,
+            )
+            .all()
+        }
+
+    changed: list = []
+    for bl in links:
+        if bl.status == BookingLinkStatus.expired:
+            continue
+        is_time_expired = (
+            bl.status == BookingLinkStatus.active
+            and bl.expires_at is not None
+            and bl.expires_at < now
+        )
+        is_cancelled_booking = bl.booking_id in cancelled_booking_ids
+        if is_time_expired or is_cancelled_booking:
+            bl.status = BookingLinkStatus.expired
+            changed.append(bl)
+
+    if changed and commit:
+        db.commit()
+        for bl in changed:
+            db.refresh(bl)
+
+    return changed

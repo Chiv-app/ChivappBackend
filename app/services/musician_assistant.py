@@ -2008,6 +2008,8 @@ def _purge_stale_reservation_state(db: Session, conversation: AssistantConversat
             and link.expires_at is not None
             and link.expires_at < datetime.utcnow()
         ):
+            if link.status != BookingLinkStatus.expired:
+                link.status = BookingLinkStatus.expired
             conversation.last_booking_link_id = None
             is_stale = True
 

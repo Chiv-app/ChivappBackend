@@ -536,7 +536,7 @@ def create_booking_review(
             db.query(BookingComplaint)
             .filter(
                 BookingComplaint.booking_id == booking.id,
-                BookingComplaint.status == BookingComplaintStatus.open,
+                BookingComplaint.status != BookingComplaintStatus.settled,
             )
             .first()
         )
@@ -1199,7 +1199,7 @@ def recommend_contractor(
             db.query(BookingComplaint)
             .filter(
                 BookingComplaint.booking_id == booking.id,
-                BookingComplaint.status == BookingComplaintStatus.open,
+                BookingComplaint.status != BookingComplaintStatus.settled,
             )
             .first()
         )
