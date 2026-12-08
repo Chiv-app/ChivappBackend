@@ -988,9 +988,7 @@ def confirm_direct_booking(
         mark_booking_notifications_read,
         notify_booking_confirmed,
     )
-    from app.services.booking_share import ensure_booking_share_enabled
 
-    ensure_booking_share_enabled(booking)
     mark_booking_notifications_read(db, user_id=current_user.id, booking_id=booking.id)
     if musician_user:
         notify_booking_confirmed(db, musician_user, str(booking.id), current_user)
