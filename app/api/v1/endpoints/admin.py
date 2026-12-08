@@ -3228,6 +3228,7 @@ def run_maintenance_sweep(
     2) Cancela cotizaciones >48h sin confirmación ni pago retenido.
     3) Promueve a completed reservas cuyo periodo de gracia post-evento (>24h) venció sin reclamo pendiente.
     """
+    from app.models.booking_complaint import BookingComplaint, BookingComplaintStatus
     from app.models.booking_link import BookingLink, BookingLinkStatus
     from app.services.booking_lifecycle import (
         expire_stale_booking_links,
