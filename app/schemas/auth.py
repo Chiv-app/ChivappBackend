@@ -1,4 +1,4 @@
-from pydantic import BaseModel, EmailStr, Field, model_validator
+from pydantic import BaseModel, EmailStr, Field
 
 
 class LoginRequest(BaseModel):
@@ -14,15 +14,6 @@ class RegisterRequest(BaseModel):
     username: str | None = Field(default=None, max_length=64)
     phone: str | None = Field(default=None, max_length=30)
     accepted_terms: bool = False
-
-    @model_validator(mode="after")
-    def check_contractor_requirements(self) -> "RegisterRequest":
-        if self.role == "contractor":
-            if not self.fullname:
-                raise ValueError("El nombre completo es requerido para contratistas.")
-            if not self.phone:
-                raise ValueError("El número de celular es requerido para contratistas.")
-        return self
 
 
 class SetPasswordRequest(BaseModel):

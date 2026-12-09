@@ -871,6 +871,16 @@ def update_musician_profile(
                 fullname_changed = True
             current_user.fullname = clean_fullname
 
+    if "phone" in updates:
+        raw_phone = updates.pop("phone")
+        if raw_phone is not None:
+            clean_phone = str(raw_phone).strip()
+            current_user.phone = (
+                assert_phone_unique(db, clean_phone, exclude_user_id=current_user.id)
+                if clean_phone
+                else None
+            )
+
     if "stage_name" in updates:
         raw_stage = updates.get("stage_name")
         if raw_stage and str(raw_stage).strip():

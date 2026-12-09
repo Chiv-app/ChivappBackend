@@ -267,6 +267,7 @@ class MusicianProfileUpdate(BaseModel):
     stage_name: str | None = Field(default=None, max_length=150)
     username: str | None = Field(default=None, max_length=80)
     fullname: str | None = Field(default=None, max_length=150)
+    phone: str | None = Field(default=None, max_length=30)
     bio: str | None = Field(default=None, max_length=5000)
     genres: list[str] | None = None
     instruments: list[str] | None = None
