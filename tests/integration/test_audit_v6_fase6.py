@@ -124,7 +124,7 @@ def test_bug5_02_admin_approve_musician_incomplete_and_complete(client, db_sessi
 
 def test_bug5_02_admin_approve_contractor_incomplete_and_complete(client, db_session):
     """BUG5-02: /admin/contractors/{id}/approve rechaza con 400 un perfil incompleto
-    y aprueba con 200 cuando todos los datos personales y documento están completos."""
+    y aprueba con 200 cuando los campos obligatorios están completos."""
     admin = User(
         email="admin.bug502.c@test.com",
         password_hash=hash_password("Pass1234!"),
@@ -136,7 +136,7 @@ def test_bug5_02_admin_approve_contractor_incomplete_and_complete(client, db_ses
     contractor_user = User(
         email="cliente.bug502@test.com",
         password_hash=hash_password("Pass1234!"),
-        fullname="Lucía Contratista",
+        fullname="",
         role=UserRole.contractor,
         is_active=True,
         is_verified=False,
@@ -154,7 +154,7 @@ def test_bug5_02_admin_approve_contractor_incomplete_and_complete(client, db_ses
 
     headers = _auth_headers(admin)
 
-    # 1. Perfil incompleto (faltan documento, dirección e imagen de DNI) -> 400
+    # 1. Perfil incompleto (falta nombre completo obligatorio) -> 400
     r_incomplete = client.post(
         f"/api/v1/admin/contractors/{c_profile.id}/approve",
         headers=headers,
@@ -169,12 +169,9 @@ def test_bug5_02_admin_approve_contractor_incomplete_and_complete(client, db_ses
     assert c_profile.status == ProfileStatus.pending_review
     assert contractor_user.is_verified is False
 
-    # 2. Completar pasos obligatorios (datos personales + documento de identidad)
-    c_profile.document_type = "DNI"
-    c_profile.document_number = "45678912"
-    c_profile.address = "Av. Arequipa 1234, Miraflores"
+    # 2. Completar campo obligatorio (nombre completo)
+    contractor_user.fullname = "Lucía Contratista"
     c_profile.city = "Lima"
-    c_profile.id_document_url = "https://res.cloudinary.com/demo/image/upload/dni_cliente.jpg"
     db_session.commit()
 
     r_complete = client.post(
