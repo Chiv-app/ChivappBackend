@@ -96,9 +96,31 @@ def search_musicians(
     if filters.max_price_per_event is not None:
         query = query.filter(MusicianProfile.price_per_event <= filters.max_price_per_event)
 
+    from sqlalchemy import case, func as sa_func
+
     skip = max(filters.skip, 0)
     limit = max(min(filters.limit, 50), 1)
     query = query.filter(*musician_listed_sql_filters())
+
+    # Ranking progresivo: perfiles profesionales (foto + bio + identidad verificada) y mejor valorados primero.
+    has_photo_expr = case(
+        (sa_func.length(sa_func.btrim(sa_func.coalesce(MusicianProfile.profile_image_url, ""))) > 0, 1),
+        else_=0,
+    )
+    has_bio_expr = case(
+        (sa_func.length(sa_func.btrim(sa_func.coalesce(MusicianProfile.bio, ""))) >= 40, 1),
+        else_=0,
+    )
+    has_doc_expr = case(
+        (sa_func.length(sa_func.btrim(sa_func.coalesce(MusicianProfile.id_document_url, ""))) > 0, 1),
+        else_=0,
+    )
+    query = query.order_by(
+        (has_photo_expr + has_bio_expr + has_doc_expr).desc(),
+        MusicianProfile.rating_avg.desc().nullslast(),
+        MusicianProfile.created_at.desc(),
+    )
+
     if filters.available_date is None:
         # Sin filtro de fecha la página se corta en la base de datos (no se carga todo el catálogo).
         query = query.offset(skip).limit(limit)
@@ -162,7 +184,7 @@ def search_musicians(
                 price_per_event=float(m.price_per_event) if m.price_per_event is not None else None,
                 rating_avg=float(m.rating_avg) if m.rating_avg is not None else None,
                 rating_count=int(m.rating_count) if m.rating_count is not None else None,
-                main_image_url=main_image_by_musician.get(m.id),
+                main_image_url=main_image_by_musician.get(m.id) or m.profile_image_url,
                 is_verified=m.user.is_verified,
                 profile_type=m.profile_type or "solo",
                 group_size=m.group_size,

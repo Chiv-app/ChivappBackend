@@ -493,6 +493,70 @@ def submit_musician_profile(
 
 
 @router.post(
+    "/musician/activate-basic",
+    response_model=MusicianProfileOut,
+    status_code=status.HTTP_200_OK,
+)
+def activate_musician_basic_profile(
+    current_user: User = Depends(deps.get_current_user),
+    db: Session = Depends(deps.get_db),
+):
+    """Activación express (Perfil Básico): requiere solo nombre artístico, género, ciudad y tarifa.
+    Autogenera usuario/slug y plantilla de contrato por defecto y deja el perfil operativo al instante
+    (agenda, enlaces de pago y URL pública). Para aparecer en el catálogo público basta 1 foto.
+    """
+    from app.services.profile_visibility import musician_has_price
+
+    if current_user.role != UserRole.musician:
+        raise HTTPException(
+            status_code=403,
+            detail="Solo los músicos pueden activar su perfil",
+        )
+
+    profile = _get_musician_profile_or_404(db, current_user)
+
+    missing: list[str] = []
+    if not (profile.stage_name or "").strip():
+        missing.append("nombre artístico")
+    if not profile.genres:
+        missing.append("género musical")
+    if not (profile.location_city or "").strip():
+        missing.append("ciudad")
+    if not musician_has_price(profile):
+        missing.append("tarifa")
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Completa los datos básicos antes de activar tu perfil. Faltan: {', '.join(missing)}",
+        )
+
+    if contract_html_text_length(profile.contract_template_body) < 50:
+        profile.contract_template_title = (
+            profile.contract_template_title or DEFAULT_CONTRACT_TEMPLATE_TITLE
+        )
+        profile.contract_template_body = build_default_contract_template_body()
+
+    if not (profile.slug or "").strip():
+        profile.slug = next_available_musician_slug(
+            db, profile.stage_name or current_user.fullname or "artista", exclude_profile_id=profile.id
+        )
+    if not (current_user.username or "").strip():
+        current_user.username = profile.slug
+
+    now = datetime.utcnow()
+    profile.status = ProfileStatus.published
+    profile.submitted_at = profile.submitted_at or now
+    profile.published_at = profile.published_at or now
+    profile.rejection_reason = None
+    if current_user.is_active:
+        current_user.is_verified = True
+
+    db.commit()
+    db.refresh(profile)
+    return _with_public_team(db, profile)
+
+
+@router.post(
     "/musician/contract/generate",
     response_model=MusicianContractGenerateOut,
     status_code=status.HTTP_200_OK,

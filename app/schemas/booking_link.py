@@ -187,7 +187,7 @@ class BookingLinkCheckout(BaseModel):
     start_time: time
     end_time: Optional[time] = None
     event_type: str = Field(..., min_length=2, max_length=100)
-    location_address: str = Field(..., min_length=5, max_length=300)
+    location_address: Optional[str] = Field(default=None, max_length=300)
     location_city: Optional[str] = Field(default=None, max_length=100)
     location_reference: Optional[str] = Field(default=None, max_length=255)
     event_description: Optional[str] = Field(default=None, max_length=2000)
@@ -236,6 +236,13 @@ class BookingLinkOtpRequest(BaseModel):
 class BookingLinkModeSwitch(BaseModel):
     payment_mode: Literal["platform", "direct"] = "direct"
     advance_amount: Optional[float] = Field(default=None, ge=0.0, le=50000.0)
+
+
+class BookingLinkPostPaymentDetails(BaseModel):
+    location_address: Optional[str] = Field(default=None, max_length=300)
+    location_city: Optional[str] = Field(default=None, max_length=120)
+    location_reference: Optional[str] = Field(default=None, max_length=255)
+    event_description: Optional[str] = Field(default=None, max_length=2000)
 
 
 class BookingLinkAutocompleteRequest(BaseModel):

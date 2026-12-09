@@ -271,10 +271,6 @@ def validate_contractor_profile(profile: ContractorProfile) -> ProfileValidation
     user = getattr(profile, "user", None)
     if not user or not getattr(user, "fullname", None) or not user.fullname.strip():
         personal_missing.append("fullname")
-    if not profile.address or not profile.address.strip():
-        personal_missing.append("address")
-    if not profile.city or not profile.city.strip():
-        personal_missing.append("city")
 
     documents_missing: list[str] = []
     if not profile.id_document_url:
@@ -305,12 +301,17 @@ def validate_contractor_profile(profile: ContractorProfile) -> ProfileValidation
         len(steps) + 1,
     )
     can_submit = all(step.completed for step in required_steps)
+    contractor_active = (
+        profile.status == ProfileStatus.published
+        and user is not None
+        and bool(user.is_active)
+    )
 
     return ProfileValidationResult(
         status=profile.status,
         current_step=current_step,
         steps=steps,
         can_submit=can_submit,
-        is_public=is_profile_public(profile),
+        is_public=contractor_active or is_profile_public(profile),
         is_ensemble_only=getattr(profile, 'is_ensemble_only', False),
     )

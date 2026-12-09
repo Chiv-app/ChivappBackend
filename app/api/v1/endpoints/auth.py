@@ -428,7 +428,8 @@ def _create_role_profile(db: Session, user: User, oauth_verified: bool = False) 
         db.add(
             ContractorProfile(
                 user_id=user.id,
-                status=ProfileStatus.published if oauth_verified else ProfileStatus.draft,
+                status=ProfileStatus.published,
+                published_at=datetime.utcnow(),
             )
         )
 

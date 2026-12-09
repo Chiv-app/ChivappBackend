@@ -44,6 +44,7 @@ from app.schemas.booking_link import (
     BookingLinkProgressUpdate,
     BookingLinkProgressOut,
     BookingLinkModeSwitch,
+    BookingLinkPostPaymentDetails,
 )
 
 router = APIRouter()
@@ -908,6 +909,11 @@ def checkout_booking_link(
     elif saved_sig_url:
         assert_private_upload_owned(db, saved_sig_url, user.id, "firma")
     
+    effective_address = (
+        (payload.location_address or "").strip()
+        or (link.location_address or "").strip()
+        or "Ubicación por confirmar"
+    )
     effective_description = (
         payload.event_description.strip()
         if payload.event_description and payload.event_description.strip()
@@ -931,7 +937,7 @@ def checkout_booking_link(
         booking.start_time = effective_start
         booking.end_time = effective_end
         booking.event_type = payload.event_type
-        booking.location_address = payload.location_address
+        booking.location_address = effective_address
         booking.location_city = payload.location_city
         booking.location_reference = payload.location_reference
         booking.event_description = effective_description
@@ -949,7 +955,7 @@ def checkout_booking_link(
             start_time=effective_start,
             end_time=effective_end,
             event_type=payload.event_type,
-            location_address=payload.location_address,
+            location_address=effective_address,
             location_city=payload.location_city,
             location_reference=payload.location_reference,
             event_description=effective_description,
@@ -1064,6 +1070,53 @@ def checkout_booking_link(
         "direct_confirmed": bool(is_direct_mode),
         "signature_image_url": saved_sig_url,
         "contract_body_sha256": (contract.context or {}).get("__signed_body_sha256__"),
+    }
+
+
+@router.patch("/{token}/post-payment-details")
+def update_post_payment_details(
+    token: str,
+    payload: BookingLinkPostPaymentDetails,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """Permite al contratista completar ubicación exacta y notas justo después de pagar en el checkout express."""
+    link = db.query(BookingLink).filter(BookingLink.token == token).first()
+    if not link or not link.booking_id:
+        raise HTTPException(status_code=404, detail="Reserva asociada al enlace no encontrada.")
+
+    booking = db.get(Booking, link.booking_id)
+    if not booking:
+        raise HTTPException(status_code=404, detail="Reserva no encontrada.")
+
+    contractor_profile = (
+        db.query(ContractorProfile)
+        .filter(ContractorProfile.user_id == current_user.id)
+        .first()
+    )
+    if not contractor_profile or booking.contractor_id != contractor_profile.id:
+        raise HTTPException(status_code=403, detail="No autorizado para editar esta reserva.")
+
+    if booking.status in (BookingStatus.cancelled, BookingStatus.completed):
+        raise HTTPException(status_code=400, detail="Esta reserva ya no admite cambios de ubicación.")
+
+    if payload.location_address and payload.location_address.strip():
+        booking.location_address = payload.location_address.strip()
+    if payload.location_city and payload.location_city.strip():
+        booking.location_city = payload.location_city.strip()
+    if payload.location_reference and payload.location_reference.strip():
+        booking.location_reference = payload.location_reference.strip()
+    if payload.event_description is not None and payload.event_description.strip():
+        booking.event_description = payload.event_description.strip()
+
+    db.commit()
+    db.refresh(booking)
+    return {
+        "booking_id": str(booking.id),
+        "location_address": booking.location_address,
+        "location_city": booking.location_city,
+        "location_reference": booking.location_reference,
+        "event_description": booking.event_description,
     }
 
 
