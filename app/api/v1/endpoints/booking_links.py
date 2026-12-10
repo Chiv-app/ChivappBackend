@@ -1054,7 +1054,28 @@ def checkout_booking_link(
     except ValueError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e))
-    
+
+    if is_direct_mode:
+        import logging
+        from app.services.booking_notifications import notify_booking_confirmed
+        from app.services.email.auth_emails import send_email_verification
+
+        direct_musician = db.get(MusicianProfile, booking.musician_id)
+        musician_user = (
+            db.get(User, direct_musician.user_id) if direct_musician else None
+        )
+        if musician_user:
+            notify_booking_confirmed(db, musician_user, str(booking.id), user)
+        if user.email and user.email_verified_at is None:
+            try:
+                send_email_verification(db, user)
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).warning(
+                    "No se pudo enviar correo de activación tras checkout directo %s: %s",
+                    booking.id,
+                    exc,
+                )
+
     db.commit()
     
     # Authenticate the user implicitly so they can view the dashboard and pay
@@ -1108,6 +1129,31 @@ def update_post_payment_details(
         booking.location_reference = payload.location_reference.strip()
     if payload.event_description is not None and payload.event_description.strip():
         booking.event_description = payload.event_description.strip()
+
+    # Refrescar el snapshot del contrato para que el PDF refleje la dirección confirmada
+    # en lugar de quedar congelado con "Ubicación por confirmar".
+    from app.models.contract import Contract
+    from app.services.contract_pdf import build_booking_contract_snapshot
+
+    contract = db.query(Contract).filter(Contract.booking_id == booking.id).first()
+    if contract:
+        musician = db.get(MusicianProfile, booking.musician_id)
+        musician_user = db.get(User, musician.user_id) if musician else None
+        if musician and musician_user:
+            prev_ctx = dict(contract.context or {})
+            new_title, new_body, new_ctx = build_booking_contract_snapshot(
+                booking,
+                musician,
+                musician_user,
+                contractor_profile,
+                current_user,
+            )
+            for meta_key in ("__already_paid_external__", "__signed_body_sha256__"):
+                if meta_key in prev_ctx:
+                    new_ctx[meta_key] = prev_ctx[meta_key]
+            contract.title = new_title
+            contract.body = new_body
+            contract.context = new_ctx
 
     db.commit()
     db.refresh(booking)

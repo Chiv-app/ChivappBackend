@@ -12,6 +12,7 @@ def is_profile_public(profile: MusicianProfile | ContractorProfile) -> bool:
         profile.status == ProfileStatus.published
         and user is not None
         and bool(user.is_verified)
+        and bool(getattr(user, "is_active", True))
     )
 
 

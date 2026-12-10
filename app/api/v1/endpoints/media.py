@@ -13,6 +13,7 @@ from app.schemas.media import (
     MusicianMediaOut,
 )
 from app.services.booking_notifications import notify_profile_needs_resubmit
+from app.services.public_cache import invalidate_public_catalog_cache
 
 router = APIRouter(prefix="/musicians/media", tags=["Musician Media"])
 
@@ -67,6 +68,7 @@ def create_my_media(
     db.add(media)
     db.commit()
     db.refresh(media)
+    invalidate_public_catalog_cache()
 
     return media
 
@@ -100,6 +102,7 @@ def update_my_media(
 
     db.commit()
     db.refresh(media)
+    invalidate_public_catalog_cache()
 
     return media
 
@@ -125,3 +128,4 @@ def delete_my_media(
         )
     db.delete(media)
     db.commit()
+    invalidate_public_catalog_cache()

@@ -153,6 +153,7 @@ def _published_musician_query(db: Session):
         .filter(
             MusicianProfile.status == ProfileStatus.published,
             User.is_verified.is_(True),
+            User.is_active.is_(True),
         )
         .order_by(MusicianProfile.created_at.desc(), MusicianProfile.id.asc())
     )
@@ -222,6 +223,8 @@ def _musician_public_reviews(
         author_label = "Cliente verificado"
         if review.author and review.author.fullname:
             author_label = review.author.fullname.split(" ")[0]
+        elif getattr(review, "guest_name", None):
+            author_label = str(review.guest_name).strip().split(" ")[0] or "Cliente"
         reviews.append(
             MusicianPublicReviewOut(
                 id=review.id,
@@ -392,7 +395,9 @@ def list_musician_profiles(
             .join(User)
             .filter(
                 MusicianProfile.status == ProfileStatus.published,
+                MusicianProfile.is_ensemble_only.is_(False),
                 User.is_verified.is_(True),
+                User.is_active.is_(True),
             )
         )
         total = base_query.count()

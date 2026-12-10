@@ -1240,6 +1240,7 @@ def mark_payout_paid(
         )
     if booking.status not in (
         BookingStatus.payment_retained,
+        BookingStatus.change_pending,
         BookingStatus.in_progress,
         BookingStatus.payment_released,
         BookingStatus.completed,

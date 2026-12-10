@@ -186,6 +186,9 @@ def invalidate_public_catalog_cache() -> None:
     r = _get_redis()
     if r is not None:
         try:
-            r.incr(_VERSION_KEY)
+            if r.get(_VERSION_KEY) is None:
+                r.set(_VERSION_KEY, 2)
+            else:
+                r.incr(_VERSION_KEY)
         except Exception:  # noqa: BLE001
             pass

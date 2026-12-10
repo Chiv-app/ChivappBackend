@@ -3,7 +3,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import logging
+import re
 import uuid
 from datetime import datetime
 from typing import Any
@@ -11,6 +13,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session, joinedload
 
 from app.api import deps
@@ -644,6 +647,60 @@ def block_conversation_contact(
     )
 
 
+def _to_whatsapp_e164(phone: str) -> str:
+    """Restaura código de país 51 para móviles peruanos guardados sin prefijo."""
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) == 9 and digits.startswith("9"):
+        return f"51{digits}"
+    return digits
+
+
+def _can_auto_interact_whatsapp(
+    db: Session,
+    musician_user: User,
+    channel: MusicianWhatsAppChannel,
+    from_phone: str,
+) -> bool:
+    """Valida si el canal puede responder/marcar leído a un remitente dado."""
+    if not channel.is_active or channel.admin_paused:
+        return False
+    config = (
+        db.query(MusicianAssistantConfig)
+        .join(MusicianProfile, MusicianProfile.id == MusicianAssistantConfig.profile_id)
+        .filter(MusicianProfile.user_id == musician_user.id)
+        .first()
+    )
+    if config is not None and not config.enabled:
+        return False
+
+    from app.services.musician_assistant import should_ignore_incoming_message
+    from app.services.uniqueness import normalize_phone
+
+    norm_phone = normalize_phone(from_phone) or from_phone
+    existing_conv = (
+        db.query(AssistantConversation)
+        .filter(
+            AssistantConversation.user_id == musician_user.id,
+            AssistantConversation.channel == "whatsapp",
+            AssistantConversation.client_phone == norm_phone,
+        )
+        .order_by(AssistantConversation.updated_at.desc())
+        .first()
+    )
+    if existing_conv and existing_conv.status in ("paused_by_musician", "ignored_personal"):
+        return False
+
+    ignored, _ = should_ignore_incoming_message(
+        db,
+        user=musician_user,
+        channel=channel,
+        client_phone=from_phone,
+        message_text="",
+        is_new_conversation=False,
+    )
+    return not ignored
+
+
 @router.post("/assistant/conversations/{conversation_id}/reply", response_model=AssistantConversationOut)
 def send_manual_musician_reply(
     conversation_id: UUID,
@@ -685,7 +742,7 @@ def send_manual_musician_reply(
         sent = _send_whatsapp_cloud_message(
             phone_number_id=wa_channel.phone_number_id,
             access_token=access_token,
-            to_phone=conv.client_phone,
+            to_phone=_to_whatsapp_e164(conv.client_phone),
             text=text_body,
         )
         if not sent:
@@ -908,10 +965,14 @@ async def receive_meta_whatsapp_webhook(
         raise HTTPException(status_code=401, detail="Firma de webhook de Meta inválida.")
 
     try:
-        payload: dict[str, Any] = await request.json()
+        payload: dict[str, Any] = json.loads(raw_body.decode("utf-8"))
     except Exception:
         raise HTTPException(status_code=400, detail="JSON inválido.")
 
+    return await run_in_threadpool(_process_meta_whatsapp_webhook, db, payload)
+
+
+def _process_meta_whatsapp_webhook(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
     processed_results: list[dict[str, Any]] = []
     logger.info("Webhook de WhatsApp recibido y firmado correctamente (%d entradas).", len(payload.get("entry") or []))
 
@@ -1028,7 +1089,9 @@ async def receive_meta_whatsapp_webhook(
                     if caption:
                         text_body = caption
                     else:
-                        if access_token:
+                        if access_token and _can_auto_interact_whatsapp(
+                            db, musician_user, channel, from_phone
+                        ):
                             _send_whatsapp_cloud_message(
                                 phone_number_id=phone_number_id,
                                 access_token=access_token,
@@ -1057,7 +1120,9 @@ async def receive_meta_whatsapp_webhook(
                             access_token,
                         )
                     if not text_body and not audio_b64:
-                        if access_token:
+                        if access_token and _can_auto_interact_whatsapp(
+                            db, musician_user, channel, from_phone
+                        ):
                             _send_whatsapp_cloud_message(
                                 phone_number_id=phone_number_id,
                                 access_token=access_token,
@@ -1069,9 +1134,13 @@ async def receive_meta_whatsapp_webhook(
                 else:
                     continue
 
-                # Marcar como leído (✓✓) y mostrar indicador "escribiendo..." mientras el asistente prepara la respuesta.
+                # Marcar como leído (✓✓) y mostrar indicador "escribiendo..." solo si corresponde responder.
                 wa_message_id = str(msg.get("id") or "").strip()
-                if access_token and wa_message_id and channel.is_active:
+                if (
+                    access_token
+                    and wa_message_id
+                    and _can_auto_interact_whatsapp(db, musician_user, channel, from_phone)
+                ):
                     send_typing_indicator(
                         phone_number_id=phone_number_id,
                         access_token=access_token,

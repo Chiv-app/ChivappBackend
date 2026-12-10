@@ -1232,12 +1232,14 @@ def mercadopago_webhook(
             payments = order_details.get("payments") or []
             processed_count = 0
             for p in payments:
-                pid = str(p.get("id"))
-                if pid:
-                    p_details = mercadopago_service.get_payment_details(pid)
-                    if p_details:
-                        mercadopago_service.process_approved_mercadopago_payment(db, p_details)
-                        processed_count += 1
+                raw_pid = p.get("id")
+                if not raw_pid:
+                    continue
+                pid = str(raw_pid)
+                p_details = mercadopago_service.get_payment_details(pid)
+                if p_details:
+                    mercadopago_service.process_approved_mercadopago_payment(db, p_details)
+                    processed_count += 1
             return {"status": "ok", "merchant_order_id": str(data_id), "payments_processed": processed_count}
         except Exception as exc:
             logger.error("Error al procesar merchant_order %s: %s", data_id, exc)

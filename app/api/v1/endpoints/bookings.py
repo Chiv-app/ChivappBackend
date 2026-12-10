@@ -293,22 +293,29 @@ def create_bookings_batch(
             seen.add(mid)
             unique_ids.append(mid)
 
+    from pydantic import ValidationError
+
     prepared: list[tuple[Booking, MusicianProfile]] = []
     for mid in unique_ids:
-        single = BookingCreate(
-            musician_id=mid,
-            event_date=payload.event_date,
-            start_time=payload.start_time,
-            end_time=payload.end_time,
-            location_address=payload.location_address,
-            location_city=payload.location_city,
-            location_reference=payload.location_reference,
-            event_type=payload.event_type,
-            event_description=payload.event_description,
-            guests_count=payload.guests_count,
-            duration_hours=payload.duration_hours,
-            estimated_budget=payload.estimated_budget,
-        )
+        try:
+            single = BookingCreate(
+                musician_id=mid,
+                event_date=payload.event_date,
+                start_time=payload.start_time,
+                end_time=payload.end_time,
+                location_address=payload.location_address,
+                location_city=payload.location_city,
+                location_reference=payload.location_reference,
+                event_type=payload.event_type,
+                event_description=payload.event_description,
+                guests_count=payload.guests_count,
+                duration_hours=payload.duration_hours,
+                estimated_budget=payload.estimated_budget,
+            )
+        except ValidationError as exc:
+            db.rollback()
+            first_msg = exc.errors()[0].get("msg", "Datos de reserva inválidos") if exc.errors() else "Datos de reserva inválidos"
+            raise HTTPException(status_code=422, detail=first_msg) from exc
         try:
             prepared.append(_prepare_booking(single, current_user, db))
         except HTTPException as exc:
@@ -1036,17 +1043,45 @@ def confirm_direct_booking(
             contractor_user=current_user,
         )
         db.flush()
+    elif contract and musician_user:
+        from app.services.contract_pdf import build_booking_contract_snapshot
+
+        new_title, new_body, new_ctx = build_booking_contract_snapshot(
+            booking,
+            musician,
+            musician_user,
+            contractor,
+            current_user,
+        )
+        contract.title = new_title
+        contract.body = new_body
+        contract.context = {**(contract.context or {}), **new_ctx}
 
     if contract:
+        from app.services.contract_pdf import compute_contract_body_sha256
+
+        expected_sha = compute_contract_body_sha256(contract.title, contract.body)
+        provided_sha = (payload.contract_body_sha256 or "").strip().lower()
+        if provided_sha and provided_sha != expected_sha:
+            raise HTTPException(
+                status_code=409,
+                detail="El contrato cambió mientras lo revisabas. Recarga y vuelve a confirmar.",
+            )
+
+        now_utc = datetime.utcnow()
+        client_ip = get_client_ip(request)
         contract.contractor_signed = True
         if saved_sig_url:
             contract.contractor_signature_url = saved_sig_url
-        contract.contractor_sign_timestamp = datetime.utcnow()
-        client_ip = get_client_ip(request)
+        contract.contractor_sign_timestamp = now_utc
+        contract.terms_accepted = True
+        contract.terms_accepted_at = now_utc
         if client_ip:
             contract.contractor_sign_ip = client_ip
+            contract.terms_accepted_ip = client_ip
         ctx = dict(contract.context or {})
         ctx["__already_paid_external__"] = True
+        ctx["__signed_body_sha256__"] = expected_sha
         contract.context = ctx
 
     booking.status = BookingStatus.payment_retained
@@ -1391,9 +1426,14 @@ def get_cancellation_quote(
     booking = get_booking_or_404(db, booking_id)
     assert_booking_participant(db, booking, current_user)
     cancelled_by = "musician" if current_user.role == UserRole.musician else "contractor"
+    from app.services.booking_lifecycle import is_event_started
+
     quote = quote_cancellation(db, booking, cancelled_by)
+    can_cancel = booking.status in CANCELLABLE_STATUSES and not (
+        booking.status in RETAINED_STATUSES and is_event_started(booking)
+    )
     return CancellationQuoteOut(
-        can_cancel=booking.status in CANCELLABLE_STATUSES,
+        can_cancel=can_cancel,
         **quote.__dict__,
     )
 
@@ -1767,6 +1807,30 @@ def claim_contractor_booking_access(
         )
 
     booking.contractor_id = claiming_profile.id
+
+    # Actualizar datos del contratista en el contrato para reemplazar el placeholder @guest.local.
+    contract = db.query(Contract).filter(Contract.booking_id == booking.id).first()
+    if contract:
+        musician = db.get(MusicianProfile, booking.musician_id)
+        musician_user = _load_musician_user(db, musician) if musician else None
+        if musician and musician_user:
+            from app.services.contract_pdf import build_booking_contract_snapshot
+
+            prev_ctx = dict(contract.context or {})
+            new_title, new_body, new_ctx = build_booking_contract_snapshot(
+                booking,
+                musician,
+                musician_user,
+                claiming_profile,
+                current_user,
+            )
+            for meta_key in ("__already_paid_external__", "__signed_body_sha256__"):
+                if meta_key in prev_ctx:
+                    new_ctx[meta_key] = prev_ctx[meta_key]
+            contract.title = new_title
+            contract.body = new_body
+            contract.context = new_ctx
+
     db.commit()
     return {
         "booking_id": str(booking.id),

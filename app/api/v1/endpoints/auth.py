@@ -1050,23 +1050,18 @@ def preview_password_setup(token: str, request: Request, db: Session = Depends(d
     if not user:
         raise HTTPException(404, "Cuenta no encontrada")
 
-    # Si ya tiene contraseña verificada, activar el integrante al abrir el enlace.
-    # Si la contraseña era de un pre-registro sin verificar (SEC6-03), reclamar propiedad.
-    if user.password_hash:
-        if user.email_verified_at is None and not user.is_verified:
-            claim_email_ownership(db, user, proof_was_password=False)
-            db.commit()
-        else:
-            activate_member_after_password(db, member)
-            mark_email_verified(user)
-            db.commit()
+    # GET debe ser idempotente (sin mutar BD ni consumir el token para evitar 404 en
+    # doble montaje, prefetch o redirección /invite/member/[token] -> /set-password).
+    has_verified_password = bool(
+        user.password_hash and (user.email_verified_at is not None or user.is_verified)
+    )
 
     return PasswordSetupPreviewOut(
         email=user.email,
         fullname=member.fullname or user.fullname,
         specialties=list(member.specialties or []),
         leader_name=leader.fullname if leader else None,
-        requires_password=not bool(user.password_hash),
+        requires_password=not has_verified_password,
     )
 
 
@@ -1309,13 +1304,21 @@ async def _oauth_callback(provider, request, code, state, error, db):
             return _frontend_redirect("/login", {"oauth_error": "account_disabled"})
         if not _can_link_by_email(user_by_email, profile):
             return _frontend_redirect("/login", {"oauth_error": "email_in_use", "oauth_provider": str(provider)})
-        _link_oauth_account(
-            db,
-            user=user_by_email,
-            provider=profile.provider,
-            provider_user_id=profile.provider_user_id,
-            email=profile.email,
-        )
+        try:
+            _link_oauth_account(
+                db,
+                user=user_by_email,
+                provider=profile.provider,
+                provider_user_id=profile.provider_user_id,
+                email=profile.email,
+                email_verified=bool(profile.email_verified),
+            )
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, str) else "link_failed"
+            return _frontend_redirect(
+                "/login",
+                {"oauth_error": detail, "oauth_provider": str(provider)},
+            )
         if profile.picture_url and not user_by_email.profile_picture_url:
             user_by_email.profile_picture_url = profile.picture_url
         if not user_by_email.email_verified_at:
@@ -1626,6 +1629,7 @@ def verify_email(
         raise HTTPException(400, "Enlace de verificación no válido") from exc
 
     same_session = session_user is not None and session_user.id == user.id
+    same_device = _has_registration_proof(request, user)
     password_matches = bool(
         payload
         and payload.password
@@ -1633,7 +1637,7 @@ def verify_email(
         and verify_password(payload.password, user.password_hash)
     )
     password_reset_sent = False
-    if same_session or password_matches:
+    if same_session or same_device or password_matches:
         _issue_login(response, user)
     elif user.password_hash:
         user.password_hash = None

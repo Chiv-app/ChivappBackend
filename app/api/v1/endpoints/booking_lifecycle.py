@@ -512,6 +512,9 @@ def create_booking_review(
 
     if is_final:
         recompute_musician_rating(db, booking.musician_id)
+        from app.services.public_cache import invalidate_public_catalog_cache
+
+        invalidate_public_catalog_cache()
 
     has_musician_rec = (
         db.query(ContractorRecommendation)

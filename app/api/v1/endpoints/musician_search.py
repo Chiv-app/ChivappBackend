@@ -134,10 +134,11 @@ def _execute_musician_search(
         (sa_func.length(sa_func.btrim(sa_func.coalesce(MusicianProfile.id_document_url, ""))) > 0, 1),
         else_=0,
     )
-    query = query.order_by(
+    query = query.order_by(None).order_by(
         (has_photo_expr + has_bio_expr + has_doc_expr).desc(),
         MusicianProfile.rating_avg.desc().nullslast(),
         MusicianProfile.created_at.desc(),
+        MusicianProfile.id.asc(),
     )
 
     if filters.available_date is None:

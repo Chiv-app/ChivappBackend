@@ -394,6 +394,9 @@ def update_user(
     )
     db.commit()
     db.refresh(user)
+    from app.services.public_cache import invalidate_public_catalog_cache
+
+    invalidate_public_catalog_cache()
     return user
 
 
@@ -583,6 +586,9 @@ def approve_musician_profile(
     )
     db.commit()
     db.refresh(profile)
+    from app.services.public_cache import invalidate_public_catalog_cache
+
+    invalidate_public_catalog_cache()
     return _musician_admin_out(profile)
 
 
@@ -639,6 +645,9 @@ def reject_musician_profile(
     )
     db.commit()
     db.refresh(profile)
+    from app.services.public_cache import invalidate_public_catalog_cache
+
+    invalidate_public_catalog_cache()
     return _musician_admin_out(profile)
 
 
@@ -697,6 +706,9 @@ def moderate_musician_profile(
     )
     db.commit()
     db.refresh(profile)
+    from app.services.public_cache import invalidate_public_catalog_cache
+
+    invalidate_public_catalog_cache()
     return _musician_admin_out(profile)
 
 
