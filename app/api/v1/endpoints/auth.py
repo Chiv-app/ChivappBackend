@@ -1246,6 +1246,7 @@ def oauth_start(
     provider: str,
     request: Request,
     intent: str = Query(default="login", pattern="^(login|link)$"),
+    redirect: str | None = Query(default=None),
     db: Session = Depends(deps.get_db),
 ):
     try:
@@ -1257,7 +1258,11 @@ def oauth_start(
     except HTTPException:
         return _frontend_redirect("/login", {"oauth_error": "unsupported_provider"})
 
-    state_payload = {"intent": intent, "nonce": secrets.token_urlsafe(24)}
+    state_payload: dict = {"intent": intent, "nonce": secrets.token_urlsafe(24)}
+    if redirect:
+        safe_target = _safe_redirect_path(redirect)
+        if safe_target != "/":
+            state_payload["redirect"] = safe_target
     if intent == "link":
         user = _optional_user(request, db)
         if not user:
@@ -1331,6 +1336,14 @@ async def _oauth_callback(provider, request, code, state, error, db):
         return _frontend_redirect("/login", {"oauth_error": "invalid_state", "oauth_provider": str(provider)})
     intent = state_payload["intent"]
     link_user_id = state_payload.get("uid")
+    raw_redirect = state_payload.get("redirect")
+    safe_redirect = (
+        _safe_redirect_path(raw_redirect)
+        if isinstance(raw_redirect, str) and raw_redirect
+        else None
+    )
+    if safe_redirect == "/":
+        safe_redirect = None
 
     try:
         profile = await exchange_code_for_profile(provider, code)
@@ -1395,7 +1408,7 @@ async def _oauth_callback(provider, request, code, state, error, db):
             user.email_verified_at = datetime.utcnow()
         if same_verified and user.role == UserRole.contractor and not user.is_verified:
             user.is_verified = True
-        redirect = _frontend_redirect(_post_login_path(user))
+        redirect = _frontend_redirect(safe_redirect or _post_login_path(user))
         _issue_login(redirect, user)
         db.commit()
         return redirect
@@ -1432,7 +1445,7 @@ async def _oauth_callback(provider, request, code, state, error, db):
             user_by_email.is_verified = True
         # Invalida sesiones previas (p. ej. de una cuenta sombra creada por otro).
         _revoke_sessions(user_by_email)
-        redirect = _frontend_redirect(_post_login_path(user_by_email))
+        redirect = _frontend_redirect(safe_redirect or _post_login_path(user_by_email))
         _issue_login(redirect, user_by_email)
         db.commit()
         return redirect
@@ -1447,7 +1460,10 @@ async def _oauth_callback(provider, request, code, state, error, db):
             "email_verified": bool(profile.email_verified),
         }
     )
-    redirect = _frontend_redirect("/complete-role")
+    redirect = _frontend_redirect(
+        "/complete-role",
+        {"redirect": safe_redirect} if safe_redirect else None,
+    )
     _set_oauth_pending_cookie(redirect, pending)
     return redirect
 
