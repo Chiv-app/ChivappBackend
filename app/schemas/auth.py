@@ -16,6 +16,10 @@ class RegisterRequest(BaseModel):
     accepted_terms: bool = False
 
 
+class SwitchOnboardingRoleRequest(BaseModel):
+    role: str = Field(..., max_length=32)
+
+
 class SetPasswordRequest(BaseModel):
     password: str = Field(min_length=8, max_length=128)
     token: str | None = Field(default=None, max_length=512)

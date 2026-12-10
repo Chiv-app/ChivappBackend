@@ -44,6 +44,7 @@ from app.schemas.auth import (
     OAuthPendingOut,
     PasswordSetupPreviewOut,
     RegisterRequest,
+    SwitchOnboardingRoleRequest,
     SetPasswordRequest,
     TokenOut,
     VerifyEmailRequest,
@@ -1039,6 +1040,110 @@ def get_me(
     is_member = is_ensemble_member_account(db, current_user)
     base = UserOut.model_validate(current_user)
     return base.model_copy(update={"is_ensemble_member": is_member})
+
+
+@router.post("/switch-onboarding-role", response_model=UserOut)
+@limiter.limit(settings.RATE_LIMIT_LOGIN)
+def switch_onboarding_role(
+    payload: SwitchOnboardingRoleRequest,
+    request: Request,
+    response: Response,
+    current_user: User = Depends(deps.get_current_user),
+    db: Session = Depends(deps.get_db),
+):
+    """Permite cambiar entre músico y contratante durante el onboarding inicial (antes de publicar o reservar)."""
+    target_str = (payload.role or "").strip().lower()
+    if target_str not in (UserRole.musician.value, UserRole.contractor.value):
+        raise HTTPException(status_code=400, detail="Rol destino inválido.")
+
+    if current_user.role == UserRole.admin:
+        raise HTTPException(status_code=403, detail="Las cuentas de administrador no pueden cambiar de rol.")
+
+    if current_user.role.value == target_str:
+        return UserOut.model_validate(current_user)
+
+    if is_ensemble_member_account(db, current_user):
+        raise HTTPException(
+            status_code=400,
+            detail="Las cuentas de integrante de agrupación no pueden cambiar de rol aquí.",
+        )
+
+    from app.models.booking import Booking
+    from app.models.booking_link import BookingLink
+
+    if current_user.role == UserRole.musician:
+        m_profiles = (
+            db.query(MusicianProfile)
+            .filter(MusicianProfile.user_id == current_user.id)
+            .all()
+        )
+        m_ids = [p.id for p in m_profiles]
+        if any(p.status == ProfileStatus.published for p in m_profiles):
+            raise HTTPException(
+                status_code=400,
+                detail="Tu perfil de músico ya está publicado. Crea una cuenta aparte si deseas contratar como cliente.",
+            )
+        if m_ids:
+            has_bookings = (
+                db.query(Booking.id).filter(Booking.musician_id.in_(m_ids)).first()
+                is not None
+            )
+            has_links = (
+                db.query(BookingLink.id).filter(BookingLink.musician_id.in_(m_ids)).first()
+                is not None
+            )
+            if has_bookings or has_links:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No puedes cambiar de rol porque ya tienes reservas o enlaces asociados.",
+                )
+            for p in m_profiles:
+                db.delete(p)
+            db.flush()
+
+        current_user.role = UserRole.contractor
+        existing_c = (
+            db.query(ContractorProfile)
+            .filter(ContractorProfile.user_id == current_user.id)
+            .first()
+        )
+        if not existing_c:
+            _create_role_profile(db, current_user)
+    else:
+        c_profile = (
+            db.query(ContractorProfile)
+            .filter(ContractorProfile.user_id == current_user.id)
+            .first()
+        )
+        if c_profile:
+            has_bookings = (
+                db.query(Booking.id)
+                .filter(Booking.contractor_id == c_profile.id)
+                .first()
+                is not None
+            )
+            if has_bookings:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No puedes cambiar de rol porque ya tienes reservas registradas.",
+                )
+            db.delete(c_profile)
+            db.flush()
+
+        current_user.role = UserRole.musician
+        current_user.is_verified = False
+        existing_m = (
+            db.query(MusicianProfile)
+            .filter(MusicianProfile.user_id == current_user.id)
+            .first()
+        )
+        if not existing_m:
+            _create_role_profile(db, current_user)
+
+    db.commit()
+    db.refresh(current_user)
+    _issue_login(response, current_user)
+    return UserOut.model_validate(current_user)
 
 
 @router.get("/password-setup/{token}", response_model=PasswordSetupPreviewOut)
