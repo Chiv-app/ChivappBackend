@@ -13,6 +13,7 @@ from app.schemas.musician_search import (
     MusicianSearchResult,
 )
 from app.services.availability_match import matching_slots
+from app.services.public_cache import get_or_set_json, make_cache_key
 from app.services.profile_visibility import (
     is_musician_listed_publicly,
     musician_listed_sql_filters,
@@ -36,6 +37,24 @@ def search_musicians(
     filters: MusicianSearchFilters,
     db: Session = Depends(deps.get_db),
 ):
+    def _run_search() -> list[dict]:
+        return [item.model_dump(mode="json") for item in _execute_musician_search(filters, db)]
+
+    # Con fecha exacta la disponibilidad cambia minuto a minuto con reservas nuevas;
+    # sin fecha cacheamos 30 s para absorber picos del catálogo público.
+    if filters.available_date is None:
+        return get_or_set_json(
+            make_cache_key("musicians_search", filters.model_dump(mode="json")),
+            30,
+            _run_search,
+        )
+    return _execute_musician_search(filters, db)
+
+
+def _execute_musician_search(
+    filters: MusicianSearchFilters,
+    db: Session,
+) -> list[MusicianSearchResult]:
     query = (
         db.query(MusicianProfile)
         .join(User)

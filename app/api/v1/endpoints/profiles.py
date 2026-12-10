@@ -67,6 +67,11 @@ from app.services.musician_profiles import (
 )
 from app.services.profile_details import normalize_type_and_details
 from app.services.repertoire import prepare_musician_updates, repertoire_from_profile
+from app.services.public_cache import (
+    get_or_set_json,
+    invalidate_public_catalog_cache,
+    make_cache_key,
+)
 from app.services.uniqueness import (
     assert_document_number_unique,
     assert_phone_unique,
@@ -343,21 +348,25 @@ def _get_contractor_profile_or_404(db: Session, current_user: User) -> Contracto
 def get_platform_stats(response: Response, db: Session = Depends(deps.get_db)):
     """Cifras reales y públicas para la landing (sin datos inventados)."""
     response.headers["Cache-Control"] = "public, max-age=60"
-    candidates = _published_musician_query(db).all()
-    listed = [p for p in candidates if is_musician_listed_publicly(db, p)]
 
-    ratings = [float(p.rating_avg) for p in listed if p.rating_avg is not None]
-    average_rating = round(sum(ratings) / len(ratings), 1) if ratings else None
+    def _compute() -> dict:
+        candidates = _published_musician_query(db).all()
+        listed = [p for p in candidates if is_musician_listed_publicly(db, p)]
 
-    completed_bookings_count = (
-        db.query(Booking).filter(Booking.status == BookingStatus.completed).count()
-    )
+        ratings = [float(p.rating_avg) for p in listed if p.rating_avg is not None]
+        average_rating = round(sum(ratings) / len(ratings), 1) if ratings else None
 
-    return PlatformStatsOut(
-        musicians_count=len(listed),
-        completed_bookings_count=completed_bookings_count,
-        average_rating=average_rating,
-    )
+        completed_bookings_count = (
+            db.query(Booking).filter(Booking.status == BookingStatus.completed).count()
+        )
+
+        return PlatformStatsOut(
+            musicians_count=len(listed),
+            completed_bookings_count=completed_bookings_count,
+            average_rating=average_rating,
+        ).model_dump(mode="json")
+
+    return get_or_set_json("platform_stats", 60, _compute)
 
 
 # =========================
@@ -375,49 +384,63 @@ def list_musician_profiles(
     limit: int = Query(default=20, ge=1, le=50),
     db: Session = Depends(deps.get_db),
 ):
-    base_query = (
-        db.query(MusicianProfile)
-        .join(User)
-        .filter(
-            MusicianProfile.status == ProfileStatus.published,
-            User.is_verified.is_(True),
+    response.headers["Cache-Control"] = "public, max-age=30"
+
+    def _compute() -> dict:
+        base_query = (
+            db.query(MusicianProfile)
+            .join(User)
+            .filter(
+                MusicianProfile.status == ProfileStatus.published,
+                User.is_verified.is_(True),
+            )
         )
-    )
-    total = base_query.count()
-    response.headers["X-Total-Count"] = str(total)
-    page = (
-        base_query.options(joinedload(MusicianProfile.user))
-        .order_by(MusicianProfile.created_at.desc(), MusicianProfile.id.asc())
-        .offset(skip)
-        .limit(limit)
-        .all()
-    )
-    if not page:
-        return []
-    # Batch-load gallery images in a single query to avoid N+1 per musician.
-    page_ids = [p.id for p in page]
-    media_rows = (
-        db.query(MusicianMedia.musician_id, MusicianMedia.url)
-        .filter(
-            MusicianMedia.musician_id.in_(page_ids),
-            MusicianMedia.type == MediaType.image,
+        total = base_query.count()
+        page = (
+            base_query.options(joinedload(MusicianProfile.user))
+            .order_by(MusicianProfile.created_at.desc(), MusicianProfile.id.asc())
+            .offset(skip)
+            .limit(limit)
+            .all()
         )
-        .order_by(
-            MusicianMedia.musician_id.asc(),
-            MusicianMedia.order_index.asc(),
-            MusicianMedia.created_at.asc(),
+        if not page:
+            return {"total": total, "items": []}
+        # Batch-load gallery images in a single query to avoid N+1 per musician.
+        page_ids = [p.id for p in page]
+        media_rows = (
+            db.query(MusicianMedia.musician_id, MusicianMedia.url)
+            .filter(
+                MusicianMedia.musician_id.in_(page_ids),
+                MusicianMedia.type == MediaType.image,
+            )
+            .order_by(
+                MusicianMedia.musician_id.asc(),
+                MusicianMedia.order_index.asc(),
+                MusicianMedia.created_at.asc(),
+            )
+            .all()
         )
-        .all()
+        images_by_musician: dict = {}
+        for mid, url in media_rows:
+            if url:
+                images_by_musician.setdefault(mid, []).append(url)
+        results = [
+            _to_musician_list_out(
+                db,
+                profile,
+                preloaded_images=images_by_musician.get(profile.id),
+            ).model_dump(mode="json")
+            for profile in page
+        ]
+        return {"total": total, "items": results}
+
+    cached = get_or_set_json(
+        make_cache_key("musicians_list", {"skip": skip, "limit": limit}),
+        30,
+        _compute,
     )
-    images_by_musician: dict = {}
-    for mid, url in media_rows:
-        if url:
-            images_by_musician.setdefault(mid, []).append(url)
-    results = []
-    for profile in page:
-        item = _to_musician_list_out(db, profile, preloaded_images=images_by_musician.get(profile.id))
-        results.append(item)
-    return results
+    response.headers["X-Total-Count"] = str(cached["total"])
+    return cached["items"]
 
 
 @router.get(
@@ -489,6 +512,7 @@ def submit_musician_profile(
     )
     db.commit()
     db.refresh(profile)
+    invalidate_public_catalog_cache()
     return _with_public_team(db, profile)
 
 
@@ -553,6 +577,7 @@ def activate_musician_basic_profile(
 
     db.commit()
     db.refresh(profile)
+    invalidate_public_catalog_cache()
     return _with_public_team(db, profile)
 
 
@@ -987,6 +1012,7 @@ def update_musician_profile(
 
     db.commit()
     db.refresh(profile)
+    invalidate_public_catalog_cache()
 
     return _with_public_team(db, profile)
 
@@ -1050,23 +1076,33 @@ def onboard_musician_profile(
 )
 def get_public_musician_profile(
     musician_id_or_slug: str,
+    response: Response,
     db: Session = Depends(deps.get_db),
 ):
-    query = _published_musician_query(db)
-    try:
-        lookup_id = UUID(musician_id_or_slug)
-    except ValueError:
-        profile = query.filter(MusicianProfile.slug == musician_id_or_slug).first()
-    else:
-        profile = query.filter(MusicianProfile.id == lookup_id).first()
+    response.headers["Cache-Control"] = "public, max-age=30"
 
-    if not profile or not is_musician_listed_publicly(db, profile):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Perfil no encontrado",
-        )
+    def _compute() -> dict:
+        query = _published_musician_query(db)
+        try:
+            lookup_id = UUID(musician_id_or_slug)
+        except ValueError:
+            profile = query.filter(MusicianProfile.slug == musician_id_or_slug).first()
+        else:
+            profile = query.filter(MusicianProfile.id == lookup_id).first()
 
-    return _to_musician_public_out(db, profile)
+        if not profile or not is_musician_listed_publicly(db, profile):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Perfil no encontrado",
+            )
+
+        return _to_musician_public_out(db, profile).model_dump(mode="json")
+
+    return get_or_set_json(
+        make_cache_key("musician_public", musician_id_or_slug),
+        30,
+        _compute,
+    )
 
 
 # =========================

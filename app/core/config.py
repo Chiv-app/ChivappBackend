@@ -87,6 +87,7 @@ class Settings(BaseSettings):
     RATE_LIMIT_ASSISTANT: str = "20/minute"
     # memory:// es por proceso; en producción con varias instancias usar redis://...
     RATE_LIMIT_STORAGE_URI: str = "memory://"
+    PUBLIC_CACHE_ENABLED: bool = True
     # Secreto compartido con el proxy de Next.js para confiar en la IP del cliente
     # que reenvía (cabecera x-chivapp-client-ip).
     PROXY_SHARED_SECRET: str = ""
