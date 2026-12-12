@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     META_WHATSAPP_APP_SECRET: str = ""
     # ID de la configuración de Embedded Signup (Meta Developers > WhatsApp > Configuración de Embedded Signup).
     META_WHATSAPP_CONFIG_ID: str = ""
+    # Conexión manual (ID + token pegados a mano): solo para pruebas internas. En producción queda apagada y los
+    # músicos conectan con el botón de Embedded Signup.
+    ASSISTANT_MANUAL_WHATSAPP_CONNECT: bool = False
     META_WHATSAPP_VERIFY_TOKEN: str = "chivapp-whatsapp-verify"
     META_GRAPH_API_VERSION: str = "v25.0"  # la que muestra el panel de Meta (cURL de API Setup) al 2026-11-30
     WHATSAPP_DEBOUNCE_SECONDS: float = Field(default=3.5, ge=0.0, le=15.0)

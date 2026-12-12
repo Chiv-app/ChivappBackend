@@ -271,6 +271,73 @@ def test_disconnect_unsubscribes_the_waba_and_clears_the_channel(client, db_sess
     assert unsub["token"] == BUSINESS_TOKEN
 
 
+MANUAL_URL = "/api/v1/assistant/whatsapp/connect"
+MANUAL_BODY = {"phone_number_id": PHONE_ID, "waba_id": WABA_ID, "access_token": BUSINESS_TOKEN}
+
+
+def test_manual_connect_is_closed_by_default(client, db_session, graph):
+    user = _musician(db_session)
+    _login(client, user)
+
+    res = client.post(MANUAL_URL, json=MANUAL_BODY)
+
+    assert res.status_code == 403
+    assert "Conectar WhatsApp" in res.json()["detail"]
+    assert graph == []
+    assert db_session.query(MusicianWhatsAppChannel).filter_by(user_id=user.id).first() is None
+
+
+def test_manual_connect_when_enabled_checks_the_token_against_meta(client, db_session, graph, monkeypatch):
+    monkeypatch.setattr(settings, "ASSISTANT_MANUAL_WHATSAPP_CONNECT", True)
+    user = _musician(db_session)
+    _login(client, user)
+
+    res = client.post(MANUAL_URL, json=MANUAL_BODY)
+
+    assert res.status_code == 200, res.text
+    assert any(c["path"] == PHONE_ID and c["token"] == BUSINESS_TOKEN for c in graph)
+    assert res.json()["phone_number_id"] == PHONE_ID
+
+
+def test_manual_connect_rejects_a_token_that_cannot_see_the_number(client, db_session, monkeypatch):
+    monkeypatch.setattr(settings, "ASSISTANT_MANUAL_WHATSAPP_CONNECT", True)
+
+    def denying(method, path, *, token=None, params=None, json_body=None):
+        raise signup.EmbeddedSignupError("Meta rechazó la solicitud: sin permiso", status_code=400)
+
+    monkeypatch.setattr(signup, "_request", denying)
+    user = _musician(db_session)
+    _login(client, user)
+
+    res = client.post(MANUAL_URL, json=MANUAL_BODY)
+
+    assert res.status_code == 400
+    assert db_session.query(MusicianWhatsAppChannel).filter_by(user_id=user.id).first() is None
+
+
+def test_manual_connect_requires_a_token(client, db_session, graph, monkeypatch):
+    monkeypatch.setattr(settings, "ASSISTANT_MANUAL_WHATSAPP_CONNECT", True)
+    _login(client, _musician(db_session))
+
+    res = client.post(MANUAL_URL, json={"phone_number_id": PHONE_ID})
+
+    assert res.status_code == 422
+    assert graph == []
+
+
+def test_channel_never_exposes_the_global_verify_token(client, db_session, configured, monkeypatch):
+    monkeypatch.setattr(settings, "META_WHATSAPP_VERIFY_TOKEN", "global-secret-verify")
+    user = _musician(db_session)
+    db_session.add(MusicianWhatsAppChannel(user_id=user.id, webhook_verify_token=None, is_active=True))
+    db_session.commit()
+    _login(client, user)
+
+    res = client.get("/api/v1/assistant/whatsapp")
+
+    assert res.status_code == 200
+    assert "global-secret-verify" not in res.text
+
+
 def test_channel_exposes_signup_data_for_the_button(client, db_session, configured):
     _login(client, _musician(db_session))
 

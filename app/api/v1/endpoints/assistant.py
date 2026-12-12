@@ -162,10 +162,8 @@ def _serialize_config_out(
 def _serialize_whatsapp_channel(channel: MusicianWhatsAppChannel) -> WhatsAppChannelOut:
     base_api = (getattr(settings, "OAUTH_REDIRECT_BASE_URL", None) or "https://chiv.app/api/v1").rstrip("/")
     webhook_url = f"{base_api}/whatsapp/webhook"
-    verify_token = (
-        channel.webhook_verify_token
-        or getattr(settings, "META_WHATSAPP_VERIFY_TOKEN", "chivapp-whatsapp-verify")
-    )
+    # Nunca se devuelve el token global de verificación; el de cada canal es interno y no se muestra al músico.
+    verify_token = channel.webhook_verify_token or ""
     meta_app_id = embedded_signup.meta_app_id() or None
     return WhatsAppChannelOut(
         connected=bool(channel.phone_number_id),
@@ -339,7 +337,24 @@ def connect_whatsapp_channel(
     current_user: User = Depends(deps.get_current_user),
 ):
     _assert_musician_user(current_user)
+    # La conexión de los músicos es la de Embedded Signup. Pegar un ID a mano no prueba que el número sea del músico,
+    # así que solo se permite con la bandera de pruebas internas, y siempre se valida contra Meta.
+    if not settings.ASSISTANT_MANUAL_WHATSAPP_CONNECT:
+        raise HTTPException(
+            status_code=403,
+            detail="Conecta tu WhatsApp con el botón «Conectar WhatsApp».",
+        )
     clean_phone_id = payload.phone_number_id.strip()
+    clean_token = (payload.access_token or "").strip()
+    if not clean_token:
+        raise HTTPException(status_code=422, detail="Falta el token de acceso para comprobar el número.")
+    try:
+        embedded_signup.get_phone_number_info(clean_phone_id, clean_token)
+    except embedded_signup.EmbeddedSignupError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Meta no confirmó que ese token tenga acceso a ese número.",
+        ) from exc
     existing = (
         db.query(MusicianWhatsAppChannel)
         .filter(
