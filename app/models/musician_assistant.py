@@ -173,6 +173,8 @@ class AssistantConversation(Base):
     # "bot_active" | "paused_by_musician" | "needs_musician" | "link_sent" | "ignored_personal"
     status = Column(String(32), nullable=False, default="bot_active", server_default=text("'bot_active'"))
     escalation_reason = Column(String(255), nullable=True)
+    # Pausa por intervención del músico: el asistente vuelve solo al pasar esta hora (UTC). Null = sin vencimiento.
+    paused_until = Column(UTCDateTime, nullable=True)
 
     extracted_data = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
     messages = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))

@@ -1954,6 +1954,33 @@ def _build_assistant_reply_raw(
     return "\n\n".join(intro_parts)
 
 
+MUSICIAN_TAKEOVER_PAUSE = timedelta(minutes=10)
+
+
+def pause_for_musician_takeover(conversation: AssistantConversation, now: datetime | None = None) -> None:
+    """El músico escribió en el chat (desde su celular o desde Chivapp): el asistente calla 10 minutos.
+
+    Cada nuevo mensaje del músico reinicia el plazo. Solo él puede reactivarlo antes, desde Chivapp.
+    """
+    conversation.status = "paused_by_musician"
+    conversation.escalation_reason = None
+    conversation.paused_until = (now or datetime.utcnow()) + MUSICIAN_TAKEOVER_PAUSE
+
+
+def resume_if_pause_expired(conversation: AssistantConversation | None, now: datetime | None = None) -> bool:
+    """Reactiva el asistente si la pausa por intervención del músico ya venció. Devuelve True si lo reactivó.
+
+    Las pausas sin vencimiento (manual desde Chivapp, anti-spam, contacto excluido) no se tocan.
+    """
+    if conversation is None or conversation.status != "paused_by_musician" or conversation.paused_until is None:
+        return False
+    if conversation.paused_until > (now or datetime.utcnow()):
+        return False
+    conversation.status = "bot_active"
+    conversation.paused_until = None
+    return True
+
+
 def _whatsapp_audio_will_be_ignored(db: Session, user: User, client_phone: str | None) -> bool:
     """True si el turno no recibirá respuesta, así que no vale la pena transcribir su audio."""
     wa_channel = get_or_create_whatsapp_channel(db, user)
@@ -1971,6 +1998,7 @@ def _whatsapp_audio_will_be_ignored(db: Session, user: User, client_phone: str |
             .order_by(AssistantConversation.updated_at.desc())
             .first()
         )
+        resume_if_pause_expired(conversation)
         if conversation and conversation.status in ("paused_by_musician", "ignored_personal"):
             return True
     # Reglas por teléfono (lista de exclusión e integrantes): no dependen del texto del mensaje.
@@ -2152,6 +2180,7 @@ def process_assistant_turn(
                 "quote": None,
                 "booking_link": None,
             }
+        resume_if_pause_expired(conversation)
         if conversation.status in ("paused_by_musician", "ignored_personal"):
             db.commit()
             return {
@@ -2183,6 +2212,7 @@ def process_assistant_turn(
         norm_phone = normalize_phone(conversation.client_phone) if conversation.client_phone else None
         if norm_phone and not consume_contact_message_slot(db, user.id, norm_phone):
             conversation.status = "paused_by_musician"
+            conversation.paused_until = None  # no vence sola: el músico la revisa y reactiva
             conversation.escalation_reason = "Pausado por actividad inusual (límite anti-spam)"
             try:
                 from app.models.notification import Notification

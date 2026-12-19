@@ -231,6 +231,8 @@ class AssistantConversationOut(BaseModel):
     client_phone: Optional[str] = None
     client_name: Optional[str] = None
     status: str
+    # Si el asistente está pausado porque el músico escribió: hora (UTC) en que vuelve solo.
+    paused_until: Optional[datetime] = None
     escalation_reason: Optional[str] = None
     extracted_data: dict[str, Any] = Field(default_factory=dict)
     messages: list[dict[str, Any]] = Field(default_factory=list)

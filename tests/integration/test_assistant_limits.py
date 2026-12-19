@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -550,3 +550,131 @@ def test_webhook_replies_even_with_burst_grouping_enabled(client, db_session, mo
     assert res.status_code == 200
     assert [r["type"] for r in res.json()["processed"]] == ["message_processed"]
     assert len(sent_messages) == 1
+
+
+# --- El músico escribe desde su celular: el asistente se pausa 10 minutos ---
+
+
+def _echo_payload(message_id: str, body: str = "Hola, te confirmo yo mismo el precio.") -> bytes:
+    """Forma documentada por Meta: campo `smb_message_echoes`, mensajes en `value.message_echoes`."""
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "WABA",
+                "changes": [
+                    {
+                        "field": "smb_message_echoes",
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "metadata": {"phone_number_id": PHONE_NUMBER_ID},
+                            "message_echoes": [
+                                {
+                                    "from": "51987654321",
+                                    "to": "51999111222",
+                                    "id": message_id,
+                                    "timestamp": "1797712636",
+                                    "type": "text",
+                                    "text": {"body": body},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    return json.dumps(payload).encode("utf-8")
+
+
+def _conversation(db_session, user) -> AssistantConversation:
+    db_session.expire_all()
+    return db_session.query(AssistantConversation).filter_by(user_id=user.id).one()
+
+
+def test_musician_echo_pauses_assistant_for_ten_minutes_then_it_resumes(
+    client, db_session, monkeypatch, sent_messages
+):
+    monkeypatch.setattr(settings, "META_WHATSAPP_APP_SECRET", APP_SECRET)
+    user, _profile = _musician(db_session)
+    _connect_channel(db_session, user)
+
+    first = _payload(_text_message("wamid.c1"))
+    assert _post_webhook(client, first, _sign(first)).status_code == 200
+    assert len(sent_messages) == 1
+
+    echo = _echo_payload("wamid.e1")
+    res = _post_webhook(client, echo, _sign(echo))
+    assert [r["type"] for r in res.json()["processed"]] == ["human_takeover"]
+    conv = _conversation(db_session, user)
+    assert conv.status == "paused_by_musician"
+    assert conv.paused_until is not None
+    assert conv.messages[-1]["sender"] == "musician"
+
+    # Dentro de los 10 minutos el asistente no contesta.
+    second = _payload(_text_message("wamid.c2", "¿Y para el domingo?"))
+    _post_webhook(client, second, _sign(second))
+    assert len(sent_messages) == 1
+
+    # Vencida la pausa, vuelve solo.
+    conv = _conversation(db_session, user)
+    conv.paused_until = datetime.utcnow() - timedelta(seconds=1)
+    db_session.commit()
+    third = _payload(_text_message("wamid.c3", "¿Sigue disponible el sábado?"))
+    _post_webhook(client, third, _sign(third))
+    assert len(sent_messages) == 2
+    conv = _conversation(db_session, user)
+    assert conv.status == "bot_active"
+    assert conv.paused_until is None
+
+
+def test_musician_writing_first_creates_a_paused_chat(client, db_session, monkeypatch, sent_messages):
+    monkeypatch.setattr(settings, "META_WHATSAPP_APP_SECRET", APP_SECRET)
+    user, _profile = _musician(db_session)
+    _connect_channel(db_session, user)
+
+    echo = _echo_payload("wamid.e-first")
+    _post_webhook(client, echo, _sign(echo))
+    reply = _payload(_text_message("wamid.c-first", "Gracias, ¿cuánto sería?"))
+    _post_webhook(client, reply, _sign(reply))
+
+    assert sent_messages == []
+    assert _conversation(db_session, user).status == "paused_by_musician"
+
+
+def test_resuming_from_chivapp_reactivates_before_ten_minutes(client, db_session, monkeypatch, sent_messages):
+    monkeypatch.setattr(settings, "META_WHATSAPP_APP_SECRET", APP_SECRET)
+    user, _profile = _musician(db_session)
+    _connect_channel(db_session, user)
+    echo = _echo_payload("wamid.e-manual")
+    _post_webhook(client, echo, _sign(echo))
+    conv = _conversation(db_session, user)
+
+    _login(client, user)
+    res = client.patch(f"/api/v1/assistant/conversations/{conv.id}/status", json={"status": "bot_active"})
+
+    assert res.status_code == 200
+    assert res.json()["status"] == "bot_active"
+    assert res.json()["paused_until"] is None
+    msg = _payload(_text_message("wamid.c-after", "¿Tienen fecha el sábado?"))
+    _post_webhook(client, msg, _sign(msg))
+    assert len(sent_messages) == 1
+
+
+def test_manual_pause_from_chivapp_does_not_expire(client, db_session, monkeypatch, sent_messages):
+    monkeypatch.setattr(settings, "META_WHATSAPP_APP_SECRET", APP_SECRET)
+    user, _profile = _musician(db_session)
+    _connect_channel(db_session, user)
+    first = _payload(_text_message("wamid.m1"))
+    _post_webhook(client, first, _sign(first))
+    conv = _conversation(db_session, user)
+
+    _login(client, user)
+    client.patch(f"/api/v1/assistant/conversations/{conv.id}/status", json={"status": "paused_by_musician"})
+    # Un eco posterior no convierte la pausa manual en una de 10 minutos.
+    echo = _echo_payload("wamid.e-m")
+    _post_webhook(client, echo, _sign(echo))
+
+    conv = _conversation(db_session, user)
+    assert conv.status == "paused_by_musician"
+    assert conv.paused_until is None
