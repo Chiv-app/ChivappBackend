@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -904,6 +905,14 @@ def _handle_account_update(db: Session, value: dict[str, Any], processed_results
     logger.info("WhatsApp: Chivapp fue desvinculado de la cuenta %s (%d canal(es)).", waba_id, len(channels))
 
 
+def _has_running_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
 def _process_debounced_whatsapp_burst(combined_text: str, meta: dict[str, Any]) -> None:
     """Procesa una ráfaga agrupada de mensajes de WhatsApp en una sesión de BD independiente."""
     from app.db.session import SessionLocal
@@ -1162,8 +1171,12 @@ def _process_meta_whatsapp_webhook(db: Session, payload: dict[str, Any]) -> dict
                         message_id=wa_message_id,
                     )
 
+                # El agrupado de ráfagas programa una tarea asyncio para después de responder a Meta. Este código
+                # corre en un hilo del threadpool, sin event loop: `create_task` fallaba, el cliente veía
+                # "escribiendo..." y nunca recibía respuesta. Además, Cloud Run limita la CPU tras responder.
+                # Solo se agrupa si de verdad hay un loop corriendo; si no, se contesta en esta misma petición.
                 debounce_secs = float(getattr(settings, "WHATSAPP_DEBOUNCE_SECONDS", 0.0) or 0.0)
-                if debounce_secs > 0 and not audio_b64 and text_body:
+                if debounce_secs > 0 and not audio_b64 and text_body and _has_running_event_loop():
                     buffered_count = enqueue_whatsapp_burst(
                         key=(phone_number_id, from_phone),
                         text=text_body,

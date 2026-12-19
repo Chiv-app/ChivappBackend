@@ -534,3 +534,19 @@ def test_admin_reads_and_updates_limits_and_musicians_cannot(client, db_session)
         json={"monthly_ai_calls_per_musician": -1, "monthly_audio_per_musician": 15, "daily_ai_calls_global": 900},
     )
     assert invalid.status_code == 422
+
+
+def test_webhook_replies_even_with_burst_grouping_enabled(client, db_session, monkeypatch, sent_messages):
+    """En producción el agrupado de ráfagas está activo (3,5 s) y el webhook corre en un hilo sin event loop:
+    antes fallaba tras el "escribiendo..." y el cliente nunca recibía respuesta."""
+    monkeypatch.setattr(settings, "META_WHATSAPP_APP_SECRET", APP_SECRET)
+    monkeypatch.setattr(settings, "WHATSAPP_DEBOUNCE_SECONDS", 3.5)
+    user, _profile = _musician(db_session)
+    _connect_channel(db_session, user)
+    body = _payload(_text_message("wamid.burst"))
+
+    res = _post_webhook(client, body, _sign(body))
+
+    assert res.status_code == 200
+    assert [r["type"] for r in res.json()["processed"]] == ["message_processed"]
+    assert len(sent_messages) == 1
