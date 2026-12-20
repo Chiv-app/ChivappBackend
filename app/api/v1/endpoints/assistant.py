@@ -1074,7 +1074,18 @@ async def receive_meta_whatsapp_webhook(
 
 def _process_meta_whatsapp_webhook(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
     processed_results: list[dict[str, Any]] = []
-    logger.info("Webhook de WhatsApp recibido y firmado correctamente (%d entradas).", len(payload.get("entry") or []))
+    # Qué avisa Meta (sin contenido ni teléfonos): p. ej. "messages:mensajes=1" o "smb_message_echoes:ecos=1".
+    # Si el músico escribe desde su celular y no aparece ningún "smb_message_echoes", Meta no está enviando ecos
+    # (falta suscribir ese campo en el webhook de la app).
+    summary = []
+    for entry in payload.get("entry") or []:
+        for change in entry.get("changes") or []:
+            value = change.get("value") or {}
+            summary.append(
+                f"{change.get('field') or '?'}:mensajes={len(value.get('messages') or [])}"
+                f",ecos={len(value.get('message_echoes') or value.get('smb_message_echoes') or [])}"
+            )
+    logger.info("Webhook de WhatsApp recibido y firmado correctamente: %s", "; ".join(summary) or "sin cambios")
 
     for entry in payload.get("entry") or []:
         for change in entry.get("changes") or []:
