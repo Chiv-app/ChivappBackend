@@ -704,6 +704,10 @@ def create_booking_invites(
             )
             .first()
         )
+        # Quien ya aceptó sigue aceptado y no recibe otro correo.
+        if invite and invite.status == BookingMemberInviteStatus.accepted:
+            results.append(invite)
+            continue
         raw_token = new_token()
         token_hash = _hash_setup_token(raw_token)
         if invite:
@@ -1036,8 +1040,22 @@ def _apply_booking_invite_response(
 
     # REMOVE FROM CALENDAR IF DECLINED
     if action == "decline" and booking.calendar_event_id and member:
-        from app.services.calendar_service import remove_attendee_from_booking_event
+        from app.services.calendar_service import (
+            _delete_user_oauth_calendar_event,
+            get_booking_calendar_event_id_for_viewer,
+            remove_attendee_from_booking_event,
+            set_booking_calendar_event_id_for_viewer,
+        )
         remove_attendee_from_booking_event(booking.calendar_event_id, member.email)
+        # Pudo haber aceptado antes de que cambiara la fecha: su evento ya no corresponde.
+        own_event = (
+            get_booking_calendar_event_id_for_viewer(booking, role="member", user_id=str(member_user.id))
+            if member_user
+            else None
+        )
+        if own_event:
+            _delete_user_oauth_calendar_event(member_user, own_event)
+            set_booking_calendar_event_id_for_viewer(booking, None, role="member", user_id=str(member_user.id))
 
     # Si el integrante acepta y tiene Google Calendar conectado, enviamos el evento a su agenda
     if action == "accept" and member_user and getattr(member_user, "google_calendar_refresh_token", None):
@@ -1188,7 +1206,13 @@ def upsert_member_payouts(
         payout.amount = item.amount
         payout.note = item.note
         payout.set_by_leader_at = now
-        if payload.lock:
+        if member.id in payload.paid_member_ids:
+            if item.amount <= 0:
+                db.rollback()
+                raise HTTPException(400, f"Escribe el monto de {member.fullname} para marcarlo como pagado.")
+            payout.status = BookingMemberPayoutStatus.paid
+            payout.paid_at = now
+        elif payload.lock:
             payout.status = BookingMemberPayoutStatus.locked
         elif payout.status != BookingMemberPayoutStatus.paid:
             payout.status = BookingMemberPayoutStatus.draft
@@ -1197,6 +1221,7 @@ def upsert_member_payouts(
 
     total_assigned = sum(amount_by_member.values(), Decimal("0"))
     if total_assigned > price_cap:
+        db.rollback()
         raise HTTPException(
             400,
             f"El reparto total (S/ {total_assigned:.2f}) no puede exceder "
@@ -1253,6 +1278,39 @@ def mark_payout_paid(
     payout.paid_at = datetime.utcnow()
     db.commit()
     db.refresh(payout)
+    return serialize_payout(payout)
+
+
+@router.post(
+    "/bookings/{booking_id}/member-payouts/{payout_id}/unmark-paid",
+    response_model=BookingMemberPayoutOut,
+)
+def unmark_payout_paid(
+    booking_id: UUID,
+    payout_id: UUID,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """Corrige un pago marcado por error: vuelve a quedar confirmado y pendiente."""
+    booking = db.get(Booking, booking_id)
+    if not booking:
+        raise HTTPException(404, "Reserva no encontrada")
+    _assert_can_manage_member_payouts(db, booking, current_user)
+    payout = (
+        db.query(BookingMemberPayout)
+        .filter(
+            BookingMemberPayout.id == payout_id,
+            BookingMemberPayout.booking_id == booking_id,
+        )
+        .first()
+    )
+    if not payout:
+        raise HTTPException(404, "Reparto no encontrado")
+    if payout.status == BookingMemberPayoutStatus.paid:
+        payout.status = BookingMemberPayoutStatus.locked
+        payout.paid_at = None
+        db.commit()
+        db.refresh(payout)
     return serialize_payout(payout)
 
 
@@ -1323,9 +1381,8 @@ def list_member_settlements(
             continue
 
         has_review = booking.id in reviews
-        can_pay = (
-            booking.status in PAYOUT_ELIGIBLE_STATUSES and has_review
-        )
+        # Igual que en la reserva: se reparte desde que está confirmada, sin exigir la reseña.
+        can_pay = booking.status in PAYOUT_ELIGIBLE_STATUSES
         lines: list[MemberSettlementLineOut] = []
         total_assigned = Decimal("0")
         total_paid = Decimal("0")

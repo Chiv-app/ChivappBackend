@@ -39,8 +39,8 @@ def _auth_headers(user: User) -> dict[str, str]:
 
 
 def test_bug5_02_admin_approve_musician_incomplete_and_complete(client, db_session):
-    """BUG5-02: /admin/musicians/{id}/approve rechaza con 400 un perfil incompleto
-    y aprueba con 200 (status=published, is_verified=True) cuando cumple todos los pasos obligatorios."""
+    """BUG5-02: /admin/musicians/{id}/approve rechaza con 400 un perfil sin documento
+    y con documento da la etiqueta «Verificado» sin tocar la publicación."""
     admin = User(
         email="admin.bug502.m@test.com",
         password_hash=hash_password("Pass1234!"),
@@ -65,26 +65,25 @@ def test_bug5_02_admin_approve_musician_incomplete_and_complete(client, db_sessi
         user_id=musician_user.id,
         stage_name="Mariachi Sol de Lima",
         bio="Biografía corta",  # < 40 chars -> incompleto
-        status=ProfileStatus.pending_review,
+        status=ProfileStatus.draft,
     )
     db_session.add(profile)
     db_session.commit()
 
     headers = _auth_headers(admin)
 
-    # 1. Perfil incompleto -> 400 con detalle de campos faltantes
+    # 1. Sin documento no hay nada que aprobar
     r_incomplete = client.post(
         f"/api/v1/admin/musicians/{profile.id}/approve",
         headers=headers,
     )
     assert r_incomplete.status_code == 400, r_incomplete.text
     detail = r_incomplete.json()["detail"]
-    assert "El perfil está incompleto" in detail
-    assert "Faltan:" in detail
+    assert "documento de identidad" in detail
 
     db_session.refresh(profile)
     db_session.refresh(musician_user)
-    assert profile.status == ProfileStatus.pending_review
+    assert profile.identity_status == "none"
     assert musician_user.is_verified is False
 
     # 2. Completar todos los campos obligatorios (pasos 1, 2, 3 -ciudad y tarifa-, 8, 9) y correo verificado
@@ -105,6 +104,9 @@ def test_bug5_02_admin_approve_musician_incomplete_and_complete(client, db_sessi
         "puntualmente en la fecha, hora y dirección pactadas con el cliente.</p>"
     )
     profile.signature_image_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    profile.status = ProfileStatus.published
+    profile.published_at = datetime.utcnow()
+    profile.identity_status = "pending"
     db_session.commit()
 
     r_complete = client.post(
@@ -114,12 +116,11 @@ def test_bug5_02_admin_approve_musician_incomplete_and_complete(client, db_sessi
     assert r_complete.status_code == 200, r_complete.text
     data = r_complete.json()
     assert data["status"] == "published"
+    assert data["identity_status"] == "approved"
 
     db_session.refresh(profile)
-    db_session.refresh(musician_user)
-    assert profile.status == ProfileStatus.published
-    assert profile.published_at is not None
-    assert musician_user.is_verified is True
+    assert profile.identity_status == "approved"
+    assert profile.identity_reviewed_at is not None
 
 
 def test_bug5_02_admin_approve_contractor_incomplete_and_complete(client, db_session):

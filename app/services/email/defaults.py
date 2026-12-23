@@ -297,7 +297,7 @@ Revisa la solicitud y envía tu cotización aquí:
             badge_color="#15803D",
             title="¡Tu perfil ha sido verificado!",
             greeting="Hola {{user_name}},",
-            lead_text="Nos alegra informarte que tu perfil de <strong>{{role_label}}</strong> ha sido revisado y verificado exitosamente por el equipo de {{app_name}}. Ya tienes acceso completo a todas las funciones de la plataforma.",
+            lead_text="Nos alegra informarte que el equipo de {{app_name}} revisó y verificó tu perfil de <strong>{{role_label}}</strong>. Desde ahora muestra la etiqueta «Verificado».",
             info_items=[
                 ("Estado", "Verificado y Aprobado"),
                 ("Tipo de perfil", "{{role_label}}"),
@@ -305,14 +305,12 @@ Revisa la solicitud y envía tu cotización aquí:
             ],
             cta_label="Ir a mi panel",
             cta_url="{{action_url}}",
-            secondary_note="Tu perfil ya es visible y está habilitado para gestionar reservas.",
+            secondary_note="La etiqueta «Verificado» da más confianza a quien te quiere contratar.",
         ),
         "text_body": """
 Hola {{user_name}},
 
-Nos alegra informarte que tu perfil de {{role_label}} ha sido revisado y verificado exitosamente por el equipo de {{app_name}}.
-
-Ya tienes acceso completo a todas las funciones de la plataforma.
+Nos alegra informarte que el equipo de {{app_name}} revisó y verificó tu perfil de {{role_label}}. Desde ahora muestra la etiqueta «Verificado».
 
 Puedes acceder a tu panel aquí:
 {{action_url}}
@@ -727,6 +725,80 @@ Ver detalles:
 {{action_url}}"""
     },
     {
+        "slug": "booking_reschedule",
+        "name": "Cambio de fecha de una reserva",
+        "description": "Se envía a ambas partes en cada paso: propuesta, aceptación, rechazo, retiro o vencimiento.",
+        "subject": "{{headline}} - {{event_type}}",
+        "available_variables": [
+            "user_name", "headline", "message", "event_type", "current_schedule",
+            "proposed_schedule", "refund_note", "app_name", "action_url",
+        ],
+        "html_body": build_email_layout(
+            category_badge="Cambio de fecha",
+            badge_bg="#FEF9C3",
+            badge_color="#854D0E",
+            title="{{headline}}",
+            greeting="Hola {{user_name}},",
+            lead_text="{{message}}",
+            info_items=[
+                ("Evento", "{{event_type}}"),
+                ("Antes", "{{current_schedule}}"),
+                ("Propuesta", "{{proposed_schedule}}"),
+            ],
+            cta_label="Ver la reserva",
+            cta_url="{{action_url}}",
+            secondary_note="{{refund_note}}",
+        ),
+        "text_body": """Hola {{user_name}},
+
+{{message}}
+
+Evento: {{event_type}}
+Antes: {{current_schedule}}
+Propuesta: {{proposed_schedule}}
+
+{{refund_note}}
+
+Ver la reserva:
+{{action_url}}"""
+    },
+    {
+        "slug": "booking_member_reschedule",
+        "name": "Cambio de fecha para integrantes",
+        "description": "Cambió la fecha de un show: el integrante debe volver a confirmar.",
+        "subject": "Cambió la fecha: {{event_type}} con {{leader_name}}",
+        "available_variables": [
+            "member_name", "leader_name", "event_type", "current_schedule",
+            "proposed_schedule", "event_location", "app_name", "action_url",
+        ],
+        "html_body": build_email_layout(
+            category_badge="Cambio de fecha",
+            badge_bg="#FEF9C3",
+            badge_color="#854D0E",
+            title="Cambió la fecha del show",
+            greeting="Hola {{member_name}},",
+            lead_text="El show con <strong>{{leader_name}}</strong> tiene nueva fecha. Confirma otra vez si puedes ir:",
+            info_items=[
+                ("Evento", "{{event_type}}"),
+                ("Antes", "{{current_schedule}}"),
+                ("Ahora", "{{proposed_schedule}}"),
+                ("Lugar", "{{event_location}}"),
+            ],
+            cta_label="Confirmar si puedo ir",
+            cta_url="{{action_url}}",
+        ),
+        "text_body": """Hola {{member_name}},
+
+El show con {{leader_name}} tiene nueva fecha. Confirma otra vez si puedes ir.
+
+Evento: {{event_type}}
+Antes: {{current_schedule}}
+Ahora: {{proposed_schedule}}
+Lugar: {{event_location}}
+
+Responde aquí: {{action_url}}"""
+    },
+    {
         "slug": "login_otp",
         "name": "Código de Inicio de Sesión",
         "description": "Se envía al usuario con el código temporal para iniciar sesión.",
@@ -803,6 +875,32 @@ Ver la reserva:
 {{action_url}}"""
     },
     {
+        "slug": "support_reply",
+        "name": "Respuesta de soporte",
+        "description": "Se envía a quien escribió a soporte (con o sin cuenta) cuando un administrador responde.",
+        "subject": "Respondimos tu mensaje",
+        "available_variables": ["user_name", "message", "response", "app_name", "action_url"],
+        "html_body": build_email_layout(
+            category_badge="Soporte",
+            title="Respondimos tu mensaje",
+            greeting="Hola {{user_name}},",
+            lead_text='<span style="white-space: pre-line;">{{response}}</span>',
+            info_items=[("Tu mensaje", "{{message}}")],
+            cta_label="Ir a {{app_name}}",
+            cta_url="{{action_url}}",
+            secondary_note="Si necesitas algo más, vuelve a escribirnos desde el botón de ayuda o a soporte@chiv.app.",
+        ),
+        "text_body": """Hola {{user_name}},
+
+{{response}}
+
+Tu mensaje:
+{{message}}
+
+Si necesitas algo más, vuelve a escribirnos desde el botón de ayuda o a soporte@chiv.app.
+{{action_url}}"""
+    },
+    {
         "slug": "ensemble_join_request",
         "name": "Invitación a una agrupación (músico con cuenta)",
         "description": "Se envía a un músico que ya tiene cuenta cuando un líder lo invita a su agrupación. Debe aceptar o rechazar.",
@@ -847,7 +945,7 @@ Si no conoces a esta persona, puedes rechazar la invitación o ignorar este corr
             badge_color="#065F46",
             title="Tu pago fue enviado",
             greeting="Hola {{user_name}},",
-            lead_text="Te transferimos <strong>S/ {{amount}}</strong> el {{paid_date}}. Referencia de la reserva: <strong>{{booking_id}}</strong>.",
+            lead_text="Te transferimos <strong>S/ {{amount}}</strong> el {{paid_date}}. Referencia: <strong>{{booking_id}}</strong>.",
             body_extra_html="<p>Según tu banco o billetera, puede tardar unas horas en verse reflejado. Si no lo ves en 48 horas, escríbenos a soporte@chiv.app.</p>",
             cta_label="Ver mis ingresos",
             cta_url="{{action_url}}",
@@ -855,7 +953,7 @@ Si no conoces a esta persona, puedes rechazar la invitación o ignorar este corr
         "text_body": """Hola {{user_name}},
 
 Te transferimos S/ {{amount}} el {{paid_date}}.
-Referencia de la reserva: {{booking_id}}
+Referencia: {{booking_id}}
 
 Según tu banco o billetera, puede tardar unas horas en verse reflejado. Si no lo ves en 48 horas, escríbenos a soporte@chiv.app.
 

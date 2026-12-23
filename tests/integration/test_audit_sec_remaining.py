@@ -355,7 +355,7 @@ def test_sec21_admin_settlements_csv_neutralizes_formulas(client, db_session):
     booking = Booking(
         contractor_id=contractor.id,
         musician_id=musician.id,
-        event_date=date(2030, 7, 1),
+        event_date=date(2025, 7, 1),
         start_time=time(18, 0),
         location_address="Av. CSV",
         event_type="-Evento",
@@ -370,7 +370,7 @@ def test_sec21_admin_settlements_csv_neutralizes_formulas(client, db_session):
         Payment(
             booking_id=booking.id,
             amount=500.0,
-            status=PaymentStatus.released,
+            status=PaymentStatus.retained,  # el archivo solo trae lo que falta pagar
         )
     )
     db_session.commit()
@@ -523,7 +523,7 @@ def test_sec2_03_sec2_05_sec2_14_payout_flow_completion_and_late_payment_alert(c
     db_session.add_all([admin, m_user, c_user])
     db_session.flush()
 
-    musician = MusicianProfile(user_id=m_user.id, stage_name="Mariachi Sec203", status=ProfileStatus.published)
+    musician = MusicianProfile(user_id=m_user.id, stage_name="Mariachi Sec203", status=ProfileStatus.published, payout_method="yape_plin", payout_phone="999888777")
     contractor = ContractorProfile(user_id=c_user.id)
     db_session.add_all([musician, contractor])
     db_session.flush()
@@ -582,13 +582,23 @@ def test_sec2_03_sec2_05_sec2_14_payout_flow_completion_and_late_payment_alert(c
     )
     assert len(admin_notifs) == 1
 
-    # Admin puede liquidar la reserva ahora que está en completed
+    # Con un retiro abierto no se puede liquidar por separado (se pagaría dos veces)...
     _login(client, admin)
     rel_res = client.post(
         f"/api/v1/admin/settlements/{booking.id}/release",
         json={"payout_reference": "BCP-LIQ-01"},
     )
-    assert rel_res.status_code == 200, rel_res.text
+    assert rel_res.status_code == 409, rel_res.text
+    # ...se paga desde «Por pagar», que cierra ese retiro.
+    pay_res = client.post(
+        f"/api/v1/admin/payables/{musician.id}/pay",
+        json={
+            "booking_ids": [str(booking.id)],
+            "expected_amount": payout_res.json()["amount"],
+            "reference": "BCP-LIQ-01",
+        },
+    )
+    assert pay_res.status_code == 200, pay_res.text
 
     # Pago tardío en reserva cancelada notifica a admin una sola vez (SEC2-03 + SEC2-14)
     cancelled_b = Booking(

@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -41,6 +41,16 @@ from app.models.musician_assistant import (
 from app.models.musician_profile import MusicianProfile
 from app.models.profile_status import ProfileStatus
 from app.models.user import User
+from app.services.assistant_reservation import (
+    address_places,
+    contains_place,
+    end_time_for,
+    match_zone,
+    mentions_far_city,
+    parse_time,
+    reconcile_changes,
+    zone_names,
+)
 from app.services.assistant_training import (
     escalation_reason,
     get_escalation_rules,
@@ -221,8 +231,8 @@ def get_or_create_whatsapp_channel(
             webhook_verify_token=secrets.token_urlsafe(16),
             is_active=True,
             auto_pause_on_human_reply=True,
-            ignore_ensemble_members=True,
-            ignore_personal_chats=True,
+            ignore_ensemble_members=False,
+            ignore_personal_chats=False,
             ignored_phones=[],
         )
         db.add(channel)
@@ -411,31 +421,17 @@ def calculate_smart_quote(
     matched_zone_label: str | None = None
     out_of_coverage = False
 
-    location_haystack = " ".join(filter(None, [zone_or_city, address])).strip().lower()
     configured_zones = list(config.zone_surcharges or [])
-
-    if location_haystack and configured_zones:
-        for z in configured_zones:
-            z_name = str(z.get("zone") or "").strip()
-            if z_name and z_name.lower() in location_haystack:
-                zone_surcharge = float(z.get("surcharge") or 0.0)
-                matched_zone_label = z_name
-                break
+    zone = match_zone(configured_zones, city=zone_or_city, address=address, base_city=profile.location_city)
+    if zone is not None:
+        zone_surcharge = float(zone.get("surcharge") or 0.0)
+        matched_zone_label = str(zone.get("zone") or "").strip()
 
     if matched_zone_label is None and distance_km is not None and distance_km > 0 and config.per_km_rate:
         zone_surcharge = round(float(distance_km) * float(config.per_km_rate), 2)
         matched_zone_label = f"{distance_km:g} km"
 
     # Detectar si menciona otra ciudad lejana fuera de cobertura
-    base_city = (profile.location_city or "").strip().lower()
-    other_cities = [
-        str(c).strip().lower()
-        for c in ((profile.details or {}).get("other_cities") or [])
-        if str(c).strip()
-    ]
-    known_zones = [str(z.get("zone") or "").strip().lower() for z in configured_zones if z.get("zone")]
-    allowed_places = {p for p in [base_city, *other_cities, *known_zones] if p}
-
     distant_cities = {
         "lima",
         "trujillo",
@@ -482,11 +478,17 @@ def calculate_smart_quote(
         "cañete",
         "canete",
     }
-    if location_haystack and matched_zone_label is None:
-        for dc in distant_cities:
-            if dc in location_haystack and dc not in allowed_places:
-                out_of_coverage = True
-                break
+    if matched_zone_label is None:
+        out_of_coverage = mentions_far_city(
+            distant_cities,
+            [
+                profile.location_city,
+                *((profile.details or {}).get("other_cities") or []),
+                *[z.get("zone") for z in configured_zones if isinstance(z, dict)],
+            ],
+            city=zone_or_city,
+            address=address,
+        )
 
     # 3b. Anillos concéntricos en el mapa (si el cliente envió coordenadas GPS)
     center_lat = (
@@ -616,7 +618,8 @@ def calculate_smart_quote(
     return {
         "package_name": pkg_name,
         "members_count": pkg_members,
-        "duration_hours": eff_hours,
+        # Sin duración pedida por el cliente vale la del paquete cotizado.
+        "duration_hours": eff_hours if duration_hours and duration_hours > 0 else pkg_hours,
         "base_price": pkg_price,
         "extra_hours_amount": extra_hours_amount,
         "zone_surcharge": zone_surcharge,
@@ -1381,6 +1384,13 @@ def extract_booking_fields_from_text_or_audio(
     return merged
 
 
+BLOCKED_REASON = "Número en tu lista de bloqueados"
+# Motivo con el que se guardaban los chats bloqueados antes de unificar el estado.
+LEGACY_BLOCKED_REASON = "Contacto agregado a tu lista de números excluidos"
+# Estados en los que el asistente no escribe en WhatsApp hasta que el músico lo reactive (o venza su pausa).
+SILENT_STATUSES = ("paused_by_musician", "needs_musician")
+
+
 def should_ignore_incoming_message(
     db: Session,
     *,
@@ -1390,14 +1400,17 @@ def should_ignore_incoming_message(
     message_text: str,
     is_new_conversation: bool,
 ) -> tuple[bool, str | None]:
-    """Evalúa las 3 reglas de protección para no responder a integrantes ni chats personales."""
+    """El asistente responde a todos, salvo a los números que el músico bloqueó en Chivapp.
+
+    Los integrantes de la agrupación solo se saltan si el músico encendió ese ajuste (apagado por defecto).
+    """
     norm_incoming = normalize_phone(client_phone) if client_phone else None
 
     # 1. Lista manual de teléfonos ignorados
     if norm_incoming:
         ignored_set = {normalize_phone(p) for p in (channel.ignored_phones or []) if p}
         if norm_incoming in ignored_set:
-            return True, "Teléfono en lista de exclusión del músico"
+            return True, BLOCKED_REASON
 
     # 2. Integrantes registrados en cualquiera de sus agrupaciones
     if channel.ignore_ensemble_members and norm_incoming:
@@ -1412,64 +1425,6 @@ def should_ignore_incoming_message(
         for m in members:
             if m.phone and normalize_phone(m.phone) == norm_incoming:
                 return True, f"Es integrante de tu agrupación ({m.fullname})"
-
-    # 3. Clasificador de chat personal/familiar en el primer mensaje
-    if channel.ignore_personal_chats and is_new_conversation:
-        lower = (message_text or "").strip().lower()
-        business_keywords = (
-            "cotiz",
-            "precio",
-            "cuanto",
-            "cuánto",
-            "cobran",
-            "cobra",
-            "serenata",
-            "cumple",
-            "evento",
-            "mariachi",
-            "boda",
-            "matrimonio",
-            "aniversario",
-            "disponib",
-            "libre",
-            "fecha",
-            "show",
-            "presentaci",
-            "hora",
-            "contrato",
-            "contrata",
-            "cancion",
-            "repertorio",
-            "tocar",
-            "tocan",
-            "sábado",
-            "sabado",
-            "domingo",
-            "viernes",
-            "quince",
-        )
-        personal_markers = (
-            "mamá",
-            "mama",
-            "papá",
-            "papa",
-            "almuerzo",
-            "almorzar",
-            "cenar",
-            "comprar pan",
-            "ya llegué",
-            "ya llegue",
-            "hermano",
-            "amor",
-            "primo",
-            "tío",
-            "tia",
-            "ensayo",
-        )
-        has_business = any(k in lower for k in business_keywords)
-        has_personal = any(k in lower for k in personal_markers)
-        if has_personal and not has_business:
-            return True, "Mensaje detectado como conversación personal/familiar"
 
     return False, None
 
@@ -1526,10 +1481,10 @@ def _create_or_update_prefilled_booking_link(
     st_parts = [int(x) for x in str(extracted["start_time"]).split(":")[:2]]
     st_time = time(st_parts[0], st_parts[1])
 
-    end_time_val: time | None = None
-    if extracted.get("end_time"):
-        et_parts = [int(x) for x in str(extracted["end_time"]).split(":")[:2]]
-        end_time_val = time(et_parts[0], et_parts[1])
+    # Si el cliente no dijo la hora de fin, sale de la duración (la que pidió o la del paquete cotizado).
+    end_time_val = parse_time(extracted.get("end_time")) or end_time_for(
+        st_time, extracted.get("duration_hours") or quote.get("duration_hours")
+    )
 
     description_lines = [quote.get("summary") or f"Show con {profile.stage_name}"]
     if extracted.get("requested_repertoire"):
@@ -1636,14 +1591,14 @@ def _has_district(extracted: dict[str, Any], profile: MusicianProfile, config: M
     """True si se sabe en qué distrito o ciudad es el evento (dicho o contenido en la dirección)."""
     if extracted.get("location_city"):
         return True
-    haystack = (extracted.get("location_address") or "").lower()
+    haystack = address_places(extracted.get("location_address"))
     details = getattr(profile, "details", None) or {}
     known = [
         getattr(profile, "location_city", None),
         *(details.get("other_cities") or []),
         *[z.get("zone") for z in (config.zone_surcharges or []) if isinstance(z, dict)],
     ]
-    return any(k and str(k).strip().lower() in haystack for k in known)
+    return any(contains_place(haystack, name) for k in known for name in zone_names(k))
 
 
 def _date_conflict_message(conflict: dict[str, Any]) -> str:
@@ -1789,6 +1744,7 @@ def _build_assistant_reply_raw(
     escalation_note: str | None = None,
     carries_booking_data: bool = False,
     allow_model: bool = True,
+    handoff_seen: bool = False,
 ) -> str:
     """Construye la respuesta del asistente (vía Gemini 3.8 Flash si hay API key, o motor conversacional estructurado).
 
@@ -1808,14 +1764,14 @@ def _build_assistant_reply_raw(
     if extracted.get("date_conflict"):
         return _date_conflict_message(extracted["date_conflict"])
 
-    if quote.get("out_of_coverage"):
+    if quote.get("out_of_coverage") and not handoff_seen:
         return (
             f"¡Gracias por escribir a **{stage_name}**! Veo que tu evento es fuera de nuestras zonas habituales "
             f"de cobertura ({profile.location_city or 'nuestra ciudad'}). Ya registré todos tus datos y le avisé "
             "directamente al director de la agrupación para que te confirme el costo de traslado en breve."
         )
 
-    if escalation_note:
+    if escalation_note and not handoff_seen:
         return (
             f"¡Gracias por escribir a **{stage_name}**! Este tipo de evento lo coordina el músico personalmente. "
             "Ya le avisé y te responde por aquí en cuanto pueda."
@@ -1828,6 +1784,19 @@ def _build_assistant_reply_raw(
         if taught is not None:
             footer = f"\n\nTu enlace sigue disponible:\n👉 {booking_link_url}" if booking_link_url else ""
             return taught.answer.strip() + footer
+
+    if handoff_seen:
+        if followup == "info":
+            return _info_reply(
+                profile=profile,
+                config=config,
+                user_message=user_message,
+                quote=quote,
+                booking_link_url=None,
+                usage_db=usage_db if allow_model else None,
+                usage_user_id=usage_user_id,
+            )
+        return "¡Con gusto! Cualquier otra duda, escríbeme por aquí."
 
     if availability_ok is False:
         return (
@@ -1955,16 +1924,150 @@ def _build_assistant_reply_raw(
 
 
 MUSICIAN_TAKEOVER_PAUSE = timedelta(minutes=10)
+OUT_OF_COVERAGE_REASON = "Evento fuera de las zonas de cobertura configuradas"
 
 
 def pause_for_musician_takeover(conversation: AssistantConversation, now: datetime | None = None) -> None:
     """El músico escribió en el chat (desde su celular o desde Chivapp): el asistente calla 10 minutos.
 
-    Cada nuevo mensaje del músico reinicia el plazo. Solo él puede reactivarlo antes, desde Chivapp.
+    Cada nuevo mensaje del músico reinicia el plazo. Solo él puede reactivarlo antes, desde Chivapp. Un chat derivado
+    no cambia: ahí el asistente ya calla y no vuelve solo.
     """
+    if conversation.status == "needs_musician":
+        return
     conversation.status = "paused_by_musician"
     conversation.escalation_reason = None
     conversation.paused_until = (now or datetime.utcnow()) + MUSICIAN_TAKEOVER_PAUSE
+
+
+def reactivate_conversation(conversation: AssistantConversation) -> None:
+    """El músico devuelve el chat al asistente."""
+    state = dict(conversation.extracted_data or {})
+    if conversation.status == "needs_musician" and conversation.escalation_reason:
+        # Ya lo vio: no se vuelve a derivar por lo mismo mientras el cliente no cambie los datos del evento.
+        state["escalation_seen"] = conversation.escalation_reason
+    conversation.extracted_data = state
+    conversation.status = "bot_active"
+    conversation.paused_until = None
+    conversation.escalation_reason = None
+
+
+def release_unblocked_conversations(db: Session, user_id: Any, channel: MusicianWhatsAppChannel) -> int:
+    """Vuelve a atender los chats que solo callaban por un bloqueo que el músico ya quitó."""
+    blocked = {normalize_phone(p) or p for p in (channel.ignored_phones or []) if p}
+    rows = (
+        db.query(AssistantConversation)
+        .filter(
+            AssistantConversation.user_id == user_id,
+            AssistantConversation.channel == "whatsapp",
+            or_(
+                AssistantConversation.status == "ignored_personal",
+                AssistantConversation.escalation_reason == LEGACY_BLOCKED_REASON,
+            ),
+        )
+        .all()
+    )
+    released = 0
+    for row in rows:
+        phone = normalize_phone(row.client_phone) or row.client_phone
+        if phone in blocked:
+            continue
+        if channel.ignore_ensemble_members and (row.escalation_reason or "").startswith("Es integrante"):
+            continue
+        row.status = "bot_active"
+        row.paused_until = None
+        row.escalation_reason = None
+        released += 1
+    return released
+
+
+def append_message(
+    conversation: AssistantConversation, sender: str, text: str, media_type: str = "text", **extra: Any
+) -> None:
+    """Agrega un mensaje al chat (la lista JSONB se reemplaza para que SQLAlchemy detecte el cambio)."""
+    now = datetime.utcnow()
+    conversation.messages = [
+        *(conversation.messages or []),
+        {
+            "id": uuid.uuid4().hex[:12],
+            "sender": sender,
+            "text": text[:4000],
+            "media_type": media_type,
+            "created_at": now.isoformat(),
+            "booking_link_token": None,
+            **extra,
+        },
+    ]
+    conversation.last_message_at = now
+
+
+def mark_last_message_failed(conversation: AssistantConversation) -> None:
+    """WhatsApp no aceptó la última respuesta: el cliente no la recibió."""
+    messages = [dict(m) for m in (conversation.messages or [])]
+    if messages and messages[-1].get("sender") != "client":
+        messages[-1]["delivery"] = "failed"
+        conversation.messages = messages
+
+
+def find_whatsapp_conversation(db: Session, user_id: Any, client_phone: str) -> AssistantConversation | None:
+    return (
+        db.query(AssistantConversation)
+        .filter(
+            AssistantConversation.user_id == user_id,
+            AssistantConversation.channel == "whatsapp",
+            AssistantConversation.client_phone == (normalize_phone(client_phone) or client_phone),
+        )
+        .order_by(AssistantConversation.updated_at.desc())
+        .first()
+    )
+
+
+def record_incoming_message(
+    db: Session, *, user: User, client_phone: str, client_name: str | None, text: str, media_type: str = "text"
+) -> AssistantConversation:
+    """Guarda un mensaje del cliente sin procesarlo, para que nunca se pierda aunque el asistente no pueda atenderlo."""
+    conversation = find_whatsapp_conversation(db, user.id, client_phone)
+    if conversation is None:
+        profile = resolve_active_profile(db, user)
+        conversation = AssistantConversation(
+            user_id=user.id,
+            profile_id=profile.id if profile else None,
+            channel="whatsapp",
+            client_phone=normalize_phone(client_phone) or client_phone,
+            client_name=client_name or "Cliente",
+            status="bot_active",
+            extracted_data={},
+            messages=[],
+        )
+        db.add(conversation)
+        db.flush()
+    append_message(conversation, "client", text, media_type)
+    return conversation
+
+
+def assistant_chat_link(conversation: AssistantConversation) -> str:
+    return f"/musician/assistant?id={conversation.id}"
+
+
+def escalate_to_musician(
+    db: Session, *, user: User, conversation: AssistantConversation, reason: str, message: str
+) -> None:
+    """Deriva el chat: en WhatsApp el asistente calla hasta que el músico lo reactive. Avisa al músico una sola vez."""
+    already = conversation.status == "needs_musician"
+    conversation.status = "needs_musician"
+    conversation.paused_until = None
+    conversation.escalation_reason = reason[:255]
+    if already:
+        return
+    db.flush()
+    notify_user(
+        db,
+        user=user,
+        type="assistant_escalation",
+        title="Tu asistente requiere tu intervención",
+        message=message,
+        meta={"conversation_id": str(conversation.id), "link": assistant_chat_link(conversation)},
+    )
 
 
 def resume_if_pause_expired(conversation: AssistantConversation | None, now: datetime | None = None) -> bool:
@@ -1999,7 +2102,7 @@ def _whatsapp_audio_will_be_ignored(db: Session, user: User, client_phone: str |
             .first()
         )
         resume_if_pause_expired(conversation)
-        if conversation and conversation.status in ("paused_by_musician", "ignored_personal"):
+        if conversation and conversation.status in SILENT_STATUSES:
             return True
     # Reglas por teléfono (lista de exclusión e integrantes): no dependen del texto del mensaje.
     ignore, _reason = should_ignore_incoming_message(
@@ -2168,7 +2271,7 @@ def process_assistant_turn(
     conversation.messages = msgs
     conversation.last_message_at = datetime.utcnow()
 
-    # 3. En WhatsApp, verificar si el chat debe ser ignorado (personal / integrante) o está pausado
+    # 3. En WhatsApp, verificar si el número está bloqueado o si el chat está pausado o derivado al músico
     if channel_type == "whatsapp":
         wa_channel = get_or_create_whatsapp_channel(db, user)
         if not wa_channel.is_active or wa_channel.admin_paused or not config.enabled:
@@ -2181,15 +2284,6 @@ def process_assistant_turn(
                 "booking_link": None,
             }
         resume_if_pause_expired(conversation)
-        if conversation.status in ("paused_by_musician", "ignored_personal"):
-            db.commit()
-            return {
-                "conversation": conversation,
-                "profile": profile,
-                "reply": None,
-                "quote": None,
-                "booking_link": None,
-            }
         ignore, reason = should_ignore_incoming_message(
             db,
             user=user,
@@ -2200,7 +2294,21 @@ def process_assistant_turn(
         )
         if ignore:
             conversation.status = "ignored_personal"
+            conversation.paused_until = None
             conversation.escalation_reason = reason
+            db.commit()
+            return {
+                "conversation": conversation,
+                "profile": profile,
+                "reply": None,
+                "quote": None,
+                "booking_link": None,
+            }
+        if conversation.status == "ignored_personal" or conversation.escalation_reason == LEGACY_BLOCKED_REASON:
+            # Callaba por el filtro anterior de chats personales o por un bloqueo que ya no existe: se vuelve a atender.
+            conversation.status = "bot_active"
+            conversation.escalation_reason = None
+        if conversation.status in SILENT_STATUSES:
             db.commit()
             return {
                 "conversation": conversation,
@@ -2229,7 +2337,7 @@ def process_assistant_turn(
                         ),
                         meta={
                             "conversation_id": str(conversation.id),
-                            "link": f"/musician/assistant?tab=conversations&conv={conversation.id}",
+                            "link": assistant_chat_link(conversation),
                         },
                     )
                 )
@@ -2252,9 +2360,9 @@ def process_assistant_turn(
     if _gps_match:
         _lat_v, _lng_v = float(_gps_match.group(1)), float(_gps_match.group(2))
         if -90.0 <= _lat_v <= 90.0 and -180.0 <= _lng_v <= 180.0:
-            _ext = dict(conversation.extracted_data or {})
-            _ext["event_lat"] = _lat_v
-            _ext["event_lng"] = _lng_v
+            _before = dict(conversation.extracted_data or {})
+            _ext = dict(_before)
+            reconcile_changes(_before, _ext, {"event_lat": _lat_v, "event_lng": _lng_v})
             conversation.extracted_data = _ext
 
     agent_failed = False
@@ -2310,6 +2418,7 @@ def process_assistant_turn(
 
     # 4. Actualizar datos extraídos acumulados en la conversación
     current_data = dict(conversation.extracted_data or {})
+    previous_data = dict(current_data)
     newly_extracted = {**_extract_fields_heuristic(clean_text), **{k: v for k, v in audio_extracted.items() if v is not None}}
     data_changed = any(newly_extracted.get(k) not in (None, "") for k in _BOOKING_FIELDS)
     for k, v in newly_extracted.items():
@@ -2332,7 +2441,10 @@ def process_assistant_turn(
         bare = re.sub(r"^(?:en|distrito de|en el distrito de)\s+", "", clean_text.strip(" .,"), flags=re.IGNORECASE)
         if bare:
             current_data["location_city"] = bare.title()
+            newly_extracted["location_city"] = bare.title()
             data_changed = True
+    # Una dirección o un horario nuevos no conservan coordenadas, recargo ni hora de fin de los anteriores.
+    reconcile_changes(previous_data, current_data, newly_extracted)
     if conversation.client_phone and not current_data.get("client_phone"):
         current_data["client_phone"] = conversation.client_phone
     if conversation.client_name and conversation.client_name != "Cliente de Prueba" and not current_data.get("client_fullname"):
@@ -2364,6 +2476,12 @@ def process_assistant_turn(
             et_time_obj = None
 
     if ev_date_obj and st_time_obj:
+        if et_time_obj is None:
+            et_time_obj = end_time_for(
+                st_time_obj,
+                current_data.get("duration_hours")
+                or calculate_smart_quote(profile, config, members_count=current_data.get("members_count"))["duration_hours"],
+            )
         availability_ok, availability_reason = check_profile_availability_summary(
             db,
             profile,
@@ -2412,6 +2530,7 @@ def process_assistant_turn(
         geo = geocode_address_google(addr_query)
         if geo is not None:
             current_data["event_lat"], current_data["event_lng"] = geo
+            current_data["coords_source"] = "geocode"
 
     # 5c. Calcular distancia/tiempo real en auto (Google Routes API) una sola vez por par de coordenadas
     c_lat = (
@@ -2439,6 +2558,8 @@ def process_assistant_turn(
                 float(current_data["event_lng"]),
             )
             current_data["route_coords_key"] = route_key
+            current_data.pop("driving_distance_km", None)
+            current_data.pop("driving_duration_minutes", None)
             if route is not None:
                 current_data["driving_distance_km"], current_data["driving_duration_minutes"] = route
 
@@ -2471,31 +2592,29 @@ def process_assistant_turn(
         guests_count=current_data.get("guests_count"),
         event_date=ev_date_obj,
     )
-    if quote.get("out_of_coverage"):
-        conversation.status = "needs_musician"
-        conversation.escalation_reason = "Evento fuera de las zonas de cobertura configuradas"
-        notify_user(
+    handoff_reason = OUT_OF_COVERAGE_REASON if quote.get("out_of_coverage") else rules_reason
+    # El músico ya vio esta derivación y reactivó la IA: una pregunta suelta se contesta sin volver a derivar.
+    handoff_seen = bool(
+        handoff_reason
+        and current_data.get("escalation_seen") == handoff_reason[:255]
+        and not data_changed
+        and (_classify_followup(clean_text) or match_faq(list_entries(db, profile.id), clean_text))
+    )
+    if handoff_reason and not handoff_seen:
+        client_label = conversation.client_name or conversation.client_phone or "Chat"
+        escalate_to_musician(
             db,
             user=user,
-            type="assistant_escalation",
-            title="Tu asistente requiere tu intervención",
+            conversation=conversation,
+            reason=handoff_reason,
             message=(
-                f"Un cliente ({conversation.client_name or conversation.client_phone or 'Chat'}) "
-                "consultó por un evento fuera de tus zonas configuradas."
+                f"Un cliente ({client_label}) consultó por un evento fuera de tus zonas configuradas."
+                if quote.get("out_of_coverage")
+                else f"Un cliente ({client_label}): {handoff_reason}."
             ),
         )
-    elif rules_reason:
-        conversation.status = "needs_musician"
-        conversation.escalation_reason = rules_reason[:255]
-        notify_user(
-            db,
-            user=user,
-            type="assistant_escalation",
-            title="Tu asistente requiere tu intervención",
-            message=(
-                f"Un cliente ({conversation.client_name or conversation.client_phone or 'Chat'}): {rules_reason}."
-            ),
-        )
+    elif handoff_seen:
+        pass  # sin enlace automático: el precio de este evento lo acuerda el músico
     elif (
         availability_ok is True
         and ev_date_obj is not None
@@ -2533,6 +2652,7 @@ def process_assistant_turn(
         data_changed=data_changed,
         extra_note=extra_note,
         escalation_note=rules_reason if not quote.get("out_of_coverage") else None,
+        handoff_seen=handoff_seen,
         carries_booking_data=any(
             newly_extracted.get(k) for k in ("event_date", "start_time", "location_address", "location_city", "date_conflict")
         ),

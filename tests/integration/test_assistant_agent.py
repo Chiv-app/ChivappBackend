@@ -381,3 +381,41 @@ def test_a_wrong_weekday_in_the_reply_is_rejected_by_the_validator(client, db_se
     turn = _say(client, "Quiero reservar")
 
     assert wrong not in turn["reply"]  # la respuesta del modelo se descartó y atendió el motor por reglas
+
+
+def test_a_handoff_always_tells_the_client_even_if_the_reply_is_invalid(client, db_session, engine):
+    profile = _musician(db_session)
+    _login(client, db_session, profile)
+
+    def script(_system, steps):
+        if _result_of(steps, "handoff_to_musician") is None:
+            return _calls(("handoff_to_musician", {"reason": "Quiere hablar con una persona"}))
+        return _text("Te lo dejo en S/ 199.00")  # precio inventado: el validador lo rechaza
+
+    engine.use(script)
+    turn = _say(client, "Quiero hablar con el músico")
+
+    assert turn["status"] == "needs_musician"
+    assert turn["reply"] == agent.HANDOFF_REPLY
+
+
+def test_a_new_address_clears_the_old_coordinates_and_end_time(client, db_session, engine):
+    profile = _musician(db_session)
+    _login(client, db_session, profile)
+
+    def update(args):
+        return lambda _s, steps: _text("Anotado.") if _result_of(steps, "update_reservation") else _calls(("update_reservation", args))
+
+    engine.use(update({"location_address": "Jr. Los Pinos 123", "district": "Comas", "start_time": "20:00", "duration_hours": 1}))
+    first = _say(client, "Es en Comas")
+    conversation = db_session.get(AssistantConversation, first["conversation_id"])
+    conversation.extracted_data = {
+        **conversation.extracted_data, "event_lat": -11.9, "event_lng": -77.0, "coords_source": "geocode", "driving_distance_km": 20.0,
+    }
+    db_session.commit()
+
+    engine.use(update({"location_address": "Av. Larco 500", "district": "Miraflores", "duration_hours": 3}))
+    data = _say(client, "Mejor en Miraflores", first["conversation_id"])["extracted_data"]
+
+    assert "event_lat" not in data and "driving_distance_km" not in data
+    assert data["end_time"] == "23:00"

@@ -282,11 +282,18 @@ def _render_html_document(
     left_signature_data_uri: str | None = None,
     right_signature_data_uri: str | None = None,
     acceptance_lines: list[str] | None = None,
+    addendum_lines: list[str] | None = None,
 ) -> str:
     acceptance_html = ""
     if acceptance_lines:
         acceptance_html = '<div class="acceptance-block">' + "".join(
             f"<p>{line}</p>" for line in acceptance_lines
+        ) + "</div>"
+    # Constancias posteriores a la firma (cambio de fecha): van después de las firmas, sin tocar el texto firmado.
+    addendum_html = ""
+    if addendum_lines:
+        addendum_html = '<div class="acceptance-block">' + "".join(
+            f"<p>{line}</p>" for line in addendum_lines
         ) + "</div>"
     left_signature_html = _signature_block_html(left_signature_data_uri)
     right_signature_html = _signature_block_html(right_signature_data_uri)
@@ -316,6 +323,7 @@ def _render_html_document(
 </td>
 </tr>
 </table>
+{addendum_html}
 </body>
 </html>"""
 
@@ -532,6 +540,7 @@ def render_contract_pdf_bytes(
     musician_signature_url: str | None = None,
     signed_at: datetime | None = None,
     sign_ip: str | None = None,
+    addendum_lines: list[str] | None = None,
 ) -> bytes:
     """Genera un PDF en memoria a partir del snapshot persistido (sin guardar archivo)."""
     ctx = context or {}
@@ -584,6 +593,7 @@ def render_contract_pdf_bytes(
         left_signature_data_uri=left_signature_data_uri,
         right_signature_data_uri=right_signature_data_uri,
         acceptance_lines=acceptance_lines,
+        addendum_lines=addendum_lines,
     )
     return _pdf_bytes_from_html(html)
 

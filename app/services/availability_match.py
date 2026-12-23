@@ -98,6 +98,94 @@ def _person_scope(db: Session, musician_id) -> tuple[list, object | None]:
     return (ids or [musician_id]), user_id
 
 
+def busy_intervals_by_musician(
+    db: Session,
+    musicians: list[MusicianProfile],
+    event_date: date,
+) -> dict:
+    """Horas ocupadas de cada músico en una fecha, en minutos desde la medianoche de ese día.
+
+    Mismo criterio que `assert_no_booking_overlap` (todos los perfiles de la persona y los eventos de otros
+    grupos que aceptó), pero en lote para que la búsqueda no haga consultas por cada resultado.
+    """
+    user_by_musician = {m.id: m.user_id for m in musicians}
+    user_ids = {uid for uid in user_by_musician.values() if uid is not None}
+    if not user_ids:
+        return {}
+    days = [event_date + timedelta(days=offset) for offset in (-1, 0, 1)]
+    busy_by_user: dict = {}
+
+    def _add(user_id, row_date: date, start: time, end: time | None) -> None:
+        if start is None:
+            return
+        offset = (row_date - event_date).days * 24 * 60
+        begin, finish = _interval_minutes(start, end)
+        busy_by_user.setdefault(user_id, []).append((begin + offset, finish + offset))
+
+    own = (
+        db.query(MusicianProfile.user_id, Booking.event_date, Booking.start_time, Booking.end_time)
+        .join(Booking, Booking.musician_id == MusicianProfile.id)
+        .filter(
+            MusicianProfile.user_id.in_(user_ids),
+            Booking.event_date.in_(days),
+            Booking.status.in_(ACTIVE_OVERLAP_STATUSES),
+        )
+        .all()
+    )
+    convoked = (
+        db.query(EnsembleMember.member_user_id, Booking.event_date, Booking.start_time, Booking.end_time)
+        .join(BookingMemberInvite, BookingMemberInvite.ensemble_member_id == EnsembleMember.id)
+        .join(Booking, Booking.id == BookingMemberInvite.booking_id)
+        .filter(
+            EnsembleMember.member_user_id.in_(user_ids),
+            BookingMemberInvite.status == BookingMemberInviteStatus.accepted,
+            Booking.event_date.in_(days),
+            Booking.status.in_(ACTIVE_OVERLAP_STATUSES),
+        )
+        .all()
+    )
+    for row in [*own, *convoked]:
+        _add(*row)
+    return {mid: busy_by_user.get(uid, []) for mid, uid in user_by_musician.items()}
+
+
+# Sin horario publicado se asume que el músico podría tocar entre las 8:00 y las 23:00.
+DEFAULT_DAY_WINDOW = (8 * 60, 23 * 60)
+
+
+def is_free_on_date(
+    day_slots: list[MusicianAvailability],
+    busy: list[tuple[int, int]],
+    *,
+    start_time: time | None = None,
+    earliest_minute: int = 0,
+) -> bool:
+    """Si el músico puede atender esa fecha.
+
+    Con hora: que un show de 2 h desde esa hora no choque. Sin hora: que quede al menos un inicio posible,
+    dentro de su horario, con 2 h seguidas libres. Un show a otra hora del día no lo saca de la búsqueda.
+    """
+    duration = DEFAULT_BOOKING_DURATION_MINUTES
+
+    def _fits(start: int) -> bool:
+        return start >= earliest_minute and all(
+            start + duration <= begin or finish <= start for begin, finish in busy
+        )
+
+    if start_time is not None:
+        return _fits(_interval_minutes(start_time)[0])
+
+    windows = [
+        (s.start_time.hour * 60 + s.start_time.minute, s.end_time.hour * 60 + s.end_time.minute)
+        for s in day_slots
+    ] or [DEFAULT_DAY_WINDOW]
+    for begin, finish in windows:
+        starts = [max(begin, earliest_minute), *(end for _, end in busy)]
+        if any(begin <= start < finish and _fits(start) for start in starts):
+            return True
+    return False
+
+
 def assert_no_booking_overlap(
     db: Session,
     musician_id,

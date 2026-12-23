@@ -255,7 +255,7 @@ def test_payout_changes_are_copied_to_the_other_profiles_without_review(client: 
     assert db_session.get(User, user.id).is_verified is True
 
 
-def test_replacing_the_document_sends_every_published_profile_back_to_review(client: TestClient, db_session: Session):
+def test_replacing_the_document_asks_for_review_in_every_profile_without_hiding_them(client: TestClient, db_session: Session):
     from app.models.uploaded_file import UploadedFile
 
     user, primary = _musician(db_session)
@@ -274,8 +274,10 @@ def test_replacing_the_document_sends_every_published_profile_back_to_review(cli
 
     assert res.status_code == 200, res.text
     db_session.expire_all()
-    assert db_session.get(MusicianProfile, primary.id).status == ProfileStatus.pending_review
-    assert db_session.get(MusicianProfile, sibling.id).status == ProfileStatus.pending_review
+    for profile_id in (primary.id, sibling.id):
+        saved = db_session.get(MusicianProfile, profile_id)
+        assert saved.status == ProfileStatus.published
+        assert saved.identity_status == "pending"
     assert db_session.get(MusicianProfile, sibling.id).id_document_url == "/uploads/private/nuevo-dni.jpg"
 
 
@@ -319,7 +321,7 @@ def test_a_person_with_a_single_published_profile_is_unverified_when_it_goes_bac
     assert db_session.get(User, user.id).is_verified is True
 
 
-def test_the_bookings_list_gathers_every_profile_and_each_can_be_opened(client: TestClient, db_session: Session):
+def test_the_bookings_list_shows_only_the_active_profile_and_each_can_be_opened(client: TestClient, db_session: Session):
     user, primary = _musician(db_session)
     _login(client, user)
     extra = _add_profile(client)
@@ -333,11 +335,11 @@ def test_the_bookings_list_gathers_every_profile_and_each_can_be_opened(client: 
     stranger, stranger_profile = _musician(db_session)
     foreign = _booking(db_session, stranger_profile, days=30)
 
-    # Con cualquiera de los dos perfiles activos se ven las reservas de ambos, y ninguna ajena.
-    for header in ({}, {PROFILE_HEADER: str(sibling.id)}):
+    # Cada perfil activo ve solo lo suyo, y nunca lo ajeno.
+    for header, expected in (({}, first), ({PROFILE_HEADER: str(sibling.id)}, second)):
         res = client.get("/api/v1/bookings", headers=header)
         assert res.status_code == 200, res.text
-        assert {b["id"] for b in res.json()} == {str(first.id), str(second.id)}
+        assert [b["id"] for b in res.json()] == [str(expected.id)]
 
     opened = client.get(f"/api/v1/bookings/{second.id}")
     assert opened.status_code == 200, opened.text
@@ -419,9 +421,11 @@ def test_the_admin_sees_the_other_profiles_of_the_same_person(client: TestClient
         stage_name="Los Hermanos Quispe",
         slug="los-hermanos-quispe",
         profile_type="group",
-        status=ProfileStatus.pending_review,
+        status=ProfileStatus.published,
+        identity_status="approved",
         availability_type=AvailabilityType.both,
     )
+    primary.identity_status = "approved"
     db_session.add(extra)
     db_session.commit()
     admin = _admin(db_session)
@@ -434,12 +438,12 @@ def test_the_admin_sees_the_other_profiles_of_the_same_person(client: TestClient
     body = pending.json()
     assert [p["id"] for p in body["other_profiles"]] == [str(primary.id)]
     assert body["other_profiles"][0]["is_primary"] is True
-    # El perfil principal ya está publicado: la identidad de la persona ya se verificó.
+    # La identidad es de la persona: vale para todos sus perfiles.
     assert body["identity_already_verified"] is True
 
     first = client.get(f"/api/v1/admin/musicians/{primary.id}").json()
     assert [p["id"] for p in first["other_profiles"]] == [str(extra.id)]
-    assert first["identity_already_verified"] is False
+    assert first["identity_already_verified"] is True
 
 
 def test_a_booking_in_one_profile_blocks_the_same_time_in_the_others(db_session: Session):
@@ -545,7 +549,8 @@ def test_updating_person_id_document_from_a_draft_profile_notifies_the_published
     assert res.status_code == 200, res.text
 
     db_session.expire_all()
-    assert db_session.get(MusicianProfile, primary.id).status == ProfileStatus.pending_review
+    assert db_session.get(MusicianProfile, primary.id).status == ProfileStatus.published
+    assert db_session.get(MusicianProfile, primary.id).identity_status == "pending"
     assert db_session.get(MusicianProfile, primary.id).id_document_url == "/uploads/private/nuevo-dni-2.jpg"
 
 

@@ -438,3 +438,75 @@ def test_nueva_contrata_already_paid_invites_members_consumes_solo_profile_and_a
     assert any(b["id"] == booking_id for b in my_bookings.json())
 
 
+
+
+def test_payout_split_confirms_and_marks_paid_in_one_step_and_can_be_corrected(client: TestClient, db_session: Session):
+    from app.models.ensemble_member import BookingMemberInvite, BookingMemberInviteStatus
+
+    leader = _user(db_session, "Carlos Quispe")
+    group = _profile(db_session, leader, "Orquesta Sol", kind="group")
+    luis = _member(db_session, leader, group, _user(db_session, "Luis Pérez"), "Luis Pérez")
+    rosa = _member(db_session, leader, group, _user(db_session, "Rosa Medina"), "Rosa Medina")
+    booking = _booking(db_session, group)
+    booking.status = BookingStatus.payment_retained
+    booking.price_agreed = Decimal("500.00")
+    for member in (luis, rosa):
+        db_session.add(
+            BookingMemberInvite(
+                booking_id=booking.id,
+                ensemble_member_id=member.id,
+                status=BookingMemberInviteStatus.accepted,
+                response_token=uuid.uuid4().hex,
+            )
+        )
+    db_session.commit()
+    _login(client, leader, group)
+    url = f"/api/v1/bookings/{booking.id}/member-payouts"
+
+    # Sin reseña previa, la vista de repartos permite lo mismo que la reserva.
+    assert client.get("/api/v1/musician/member-settlements").json()[0]["can_pay"] is True
+
+    no_amount = client.put(url, json={"items": [{"ensemble_member_id": str(luis.id), "amount": "0"}], "lock": True, "paid_member_ids": [str(luis.id)]})
+    assert no_amount.status_code == 400
+    items = [{"ensemble_member_id": str(luis.id), "amount": "300.10"}, {"ensemble_member_id": str(rosa.id), "amount": "100.00"}]
+    over = client.put(url, json={"items": [{**items[0], "amount": "500.01"}], "lock": True, "paid_member_ids": [str(luis.id)]})
+    assert over.status_code == 400
+    assert client.get(url).json() == []
+
+    saved = client.put(url, json={"items": items, "lock": True, "paid_member_ids": [str(luis.id)]})
+    assert saved.status_code == 200, saved.text
+    by_member = {row["ensemble_member_id"]: row for row in saved.json()}
+    assert by_member[str(luis.id)]["status"] == "paid" and by_member[str(luis.id)]["paid_at"]
+    assert by_member[str(rosa.id)]["status"] == "locked"
+
+    undone = client.post(f"{url}/{by_member[str(luis.id)]['id']}/unmark-paid")
+    assert undone.status_code == 200, undone.text
+    assert (undone.json()["status"], undone.json()["paid_at"]) == ("locked", None)
+
+
+def test_inviting_again_keeps_whoever_already_accepted_and_sends_no_new_email(client: TestClient, db_session: Session):
+    from app.models.email_log import EmailLog
+    from app.models.ensemble_member import BookingMemberInvite, BookingMemberInviteStatus
+
+    leader = _user(db_session, "Carlos Quispe")
+    group = _profile(db_session, leader, "Orquesta Sol", kind="group")
+    member = _member(db_session, leader, group, _user(db_session, "Luis Pérez"), "Luis Pérez")
+    booking = _booking(db_session, group)
+    booking.status = BookingStatus.payment_retained
+    invite = BookingMemberInvite(
+        booking_id=booking.id,
+        ensemble_member_id=member.id,
+        status=BookingMemberInviteStatus.accepted,
+        response_token=uuid.uuid4().hex,
+        responded_at=datetime.utcnow(),
+    )
+    db_session.add(invite)
+    db_session.commit()
+    _login(client, leader, group)
+
+    res = client.post(f"/api/v1/bookings/{booking.id}/member-invites", json={"ensemble_member_ids": [str(member.id)]})
+    assert res.status_code == 201, res.text
+    assert [row["status"] for row in res.json()] == ["accepted"]
+    db_session.expire_all()
+    assert db_session.get(BookingMemberInvite, invite.id).responded_at is not None
+    assert db_session.query(EmailLog).filter(EmailLog.recipient == member.email).count() == 0

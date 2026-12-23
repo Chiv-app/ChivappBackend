@@ -158,6 +158,8 @@ class MusicianEarningsItem(BaseModel):
     retained_at: datetime | None
     released_at: datetime | None
     created_at: datetime
+    # Parte que saldrá como reembolso de una cancelación aún sin resolver (no es ingreso).
+    refund_in_review: float = 0
 
 
 class PayoutRequestOut(BaseModel):
@@ -167,6 +169,10 @@ class PayoutRequestOut(BaseModel):
     status: str
     created_at: datetime
     processed_at: datetime | None = None
+    destination: str | None = None
+    payout_reference: str | None = None
+    rejection_reason: str | None = None
+    bookings_count: int = 0
 
     model_config = {"from_attributes": True}
 
@@ -191,6 +197,7 @@ class MusicianDebtItem(BaseModel):
     admin_contractor_refund: float | None = None
     released_at: datetime | None = None
     payout_reference: str | None = None
+    refund_in_review: float = 0
 
 
 class MusicianEarningsSummary(BaseModel):
@@ -208,7 +215,12 @@ class MusicianEarningsSummary(BaseModel):
     bookings_cancelled: int
     items: list[MusicianEarningsItem]
     debts: list[MusicianDebtItem] = []
+    # Reembolsos de cancelaciones aún sin resolver: no cuentan como ingreso del músico.
+    total_refund_in_review: float = 0
     pending_payout_request: PayoutRequestOut | None = None
+    # Cuenta de cobro ya formateada («Yape 987654321»); None si falta registrarla.
+    payout_destination: str | None = None
+    payout_history: list[PayoutRequestOut] = []
 
 
 class ContractorExpensesItem(BaseModel):

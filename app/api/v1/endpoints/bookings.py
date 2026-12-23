@@ -1,5 +1,5 @@
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -15,7 +15,16 @@ from sqlalchemy.orm import Session, joinedload, sessionmaker
 from app.api import deps
 from app.core.config import settings
 from app.schemas.booking_link import CancellationPolicyPublicOut
-from app.services.booking_lifecycle import is_pre_event
+from app.services.booking_lifecycle import (
+    attach_booking_facts,
+    booking_sort_key,
+    can_requote,
+    clear_quote_expiration,
+    expire_stale_quote_bookings,
+    is_pre_event,
+    needs_client_action,
+    needs_musician_action,
+)
 from app.api.booking_helpers import (
     assert_booking_contractor_owner,
     assert_booking_musician_owner,
@@ -53,6 +62,7 @@ from app.schemas.booking import (
     BookingSwitchPaymentMode,
     BookingUpdate,
     MusicianBookingCreate,
+    OtherProfilePendingOut,
     BookingCalendarSyncRequest,
     CancellationQuoteOut,
 )
@@ -82,6 +92,7 @@ from app.services.booking_notifications import (
     notify_booking_quoted,
     notify_booking_rejected,
     notify_booking_updated,
+    notify_user,
 )
 from app.services.musician_booking import create_musician_booking
 from app.services.musician_profiles import user_profile_ids
@@ -131,6 +142,16 @@ def get_public_cancellation_policy():
     )
 
 
+def _requested_end_time(payload: BookingCreate) -> time | None:
+    """Hora de fin de la solicitud: la indicada o, si solo dieron la duración, inicio + duración."""
+    if payload.end_time is not None or payload.duration_hours is None:
+        return payload.end_time
+    minutes = int(round(float(payload.duration_hours) * 60))
+    if minutes <= 0 or minutes >= 24 * 60:
+        return None
+    return (datetime.combine(payload.event_date, payload.start_time) + timedelta(minutes=minutes)).time()
+
+
 def _prepare_booking(
     payload: BookingCreate,
     current_user: User,
@@ -157,12 +178,13 @@ def _prepare_booking(
             MusicianProfile.id == payload.musician_id,
             MusicianProfile.status == ProfileStatus.published,
             User.is_verified.is_(True),
+            User.is_active.is_(True),
         )
         .first()
     )
 
     if not musician:
-        raise HTTPException(404, "El músico no existe o no está verificado")
+        raise HTTPException(404, "Este músico no está disponible para reservas.")
 
     if payload.event_date < get_lima_today():
         raise HTTPException(400, "La fecha del evento no puede ser anterior a hoy")
@@ -174,12 +196,13 @@ def _prepare_booking(
 
     # WP-13 (BE-05): Serializar solicitudes concurrentes sobre la agenda del mismo músico.
     db.get(MusicianProfile, musician.id, with_for_update=True)
+    end_time = _requested_end_time(payload)
     assert_musician_available(
         db,
         musician.id,
         payload.event_date,
         payload.start_time,
-        end_time=payload.end_time,
+        end_time=end_time,
     )
 
     desc_parts: list[str] = []
@@ -201,7 +224,7 @@ def _prepare_booking(
         musician_id=payload.musician_id,
         event_date=payload.event_date,
         start_time=payload.start_time,
-        end_time=payload.end_time,
+        end_time=end_time,
         location_address=payload.location_address or f"Por definir en {payload.location_city or 'Perú'}",
         location_city=payload.location_city,
         location_reference=payload.location_reference,
@@ -570,8 +593,6 @@ def list_bookings(
     db: Session = Depends(deps.get_db),
 ):
     if current_user.role == UserRole.contractor:
-        from app.services.booking_lifecycle import expire_stale_quote_bookings
-
         contractor = get_contractor_profile_or_400(db, current_user)
         stale_candidates = (
             db.query(Booking)
@@ -592,14 +613,13 @@ def list_bookings(
         )
         if status_filter is not None:
             q = q.filter(Booking.status == status_filter)
-        total = q.count()
-        response.headers["X-Total-Count"] = str(total)
-        q = q.order_by(Booking.created_at.desc())
-        if skip:
-            q = q.offset(skip)
-        if limit is not None:
-            q = q.limit(limit)
+        # Orden: por atender, próximas, pasadas y canceladas. Depende de pagos, reclamos y calificaciones,
+        # así que se ordenan las reservas de este cliente y se corta la página después.
         bookings = q.all()
+        response.headers["X-Total-Count"] = str(len(bookings))
+        attach_booking_facts(db, bookings)
+        bookings.sort(key=lambda b: booking_sort_key(b, needs_client_action(b)))
+        bookings = bookings[skip : skip + limit if limit is not None else None]
         fee_pct = (
             _preview_requested_fee_percent(db)
             if any(
@@ -617,18 +637,24 @@ def list_bookings(
         ]
 
     if current_user.role == UserRole.musician:
-        from app.services.booking_lifecycle import expire_stale_quote_bookings
-
-        get_musician_profile_or_400(db, current_user)
-        # La lista reúne las reservas de todos los perfiles de la persona.
+        active_profile = get_musician_profile_or_400(db, current_user)
+        # Solo las reservas del perfil activo. Lo pendiente en otros perfiles se avisa con
+        # GET /bookings/other-profiles-pending y cada reserva sigue abriendo por su enlace.
         owned = (
             db.query(Booking)
             .options(*booking_parties_load_options())
-            .filter(Booking.musician_id.in_(user_profile_ids(db, current_user)))
+            .filter(Booking.musician_id == active_profile.id)
             .all()
         )
         expire_stale_quote_bookings(db, owned)
-        owned_ids = {b.id for b in owned}
+        attach_booking_facts(db, owned)
+        # Las propias de otro perfil no se cuelan como «integrante».
+        owned_ids = {
+            row[0]
+            for row in db.query(Booking.id)
+            .filter(Booking.musician_id.in_(user_profile_ids(db, current_user)))
+            .all()
+        }
 
         member_ids = list_member_booking_ids(db, current_user)
         member_only_ids = [bid for bid in member_ids if bid not in owned_ids]
@@ -666,10 +692,52 @@ def list_bookings(
             )
             for b in member_bookings
         ]
-        results.sort(key=lambda row: row.created_at, reverse=True)
+        results.sort(key=lambda row: booking_sort_key(row, row.needs_musician_action))
         return results
 
     return []
+
+
+@router.get("/other-profiles-pending", response_model=list[OtherProfilePendingOut])
+def list_other_profiles_pending(
+    current_user: User = Depends(deps.get_current_user),
+    db: Session = Depends(deps.get_db),
+):
+    """Cuántas reservas por atender hay en los otros perfiles de la misma persona."""
+    if current_user.role != UserRole.musician:
+        return []
+    active_profile = get_musician_profile_or_400(db, current_user)
+    other_ids = [pid for pid in user_profile_ids(db, current_user) if pid != active_profile.id]
+    if not other_ids:
+        return []
+    bookings = (
+        db.query(Booking)
+        .options(joinedload(Booking.musician))
+        .filter(
+            Booking.musician_id.in_(other_ids),
+            Booking.status != BookingStatus.cancelled,
+        )
+        .all()
+    )
+    expire_stale_quote_bookings(db, bookings)
+    attach_booking_facts(db, bookings)
+    grouped: dict = {}
+    for booking in bookings:
+        if needs_musician_action(booking):
+            grouped.setdefault(booking.musician_id, []).append(booking)
+    result = []
+    for profile_id, rows in grouped.items():
+        rows.sort(key=lambda b: booking_sort_key(b, True))
+        result.append(
+            OtherProfilePendingOut(
+                profile_id=profile_id,
+                profile_name=rows[0].musician.stage_name or "Otro perfil",
+                pending_count=len(rows),
+                booking_id=rows[0].id,
+            )
+        )
+    result.sort(key=lambda row: row.profile_name.lower())
+    return result
 
 
 @router.get("/{booking_id}", response_model=BookingOut)
@@ -678,11 +746,10 @@ def get_booking(
     current_user: User = Depends(deps.get_current_user),
     db: Session = Depends(deps.get_db),
 ):
-    from app.services.booking_lifecycle import expire_stale_quote_bookings
-
     booking = _get_booking_with_parties(db, booking_id)
     viewer_role = assert_booking_viewer(db, booking, current_user)
     expire_stale_quote_bookings(db, [booking])
+    attach_booking_facts(db, [booking])
     invite_status = (
         resolve_member_invite_status(db, booking, current_user)
         if viewer_role == "member"
@@ -934,7 +1001,6 @@ def confirm_direct_booking(
     from app.core.limiter import get_client_ip
     from app.models.booking_link import BookingLink, BookingLinkStatus
     from app.services.availability_match import assert_musician_available
-    from app.services.booking_lifecycle import expire_stale_quote_bookings
     from app.services.uploads import assert_private_upload_owned, save_data_url_upload
 
     booking_uuid = parse_uuid(booking_id)
@@ -952,7 +1018,7 @@ def confirm_direct_booking(
     if booking.status == BookingStatus.cancelled:
         raise HTTPException(
             status_code=400,
-            detail="Esta cotización expiró por superar las 48 horas sin confirmación.",
+            detail="Esta cotización venció. Pide al artista que vuelva a cotizar.",
         )
 
     if booking.status not in (
@@ -1160,15 +1226,13 @@ def accept_quote(
     current_user: User = Depends(deps.get_current_user),
     db: Session = Depends(deps.get_db),
 ):
-    from app.services.booking_lifecycle import expire_stale_quote_bookings
-
     booking = get_booking_or_404(db, booking_id)
     contractor = assert_booking_contractor_owner(db, booking, current_user)
 
     if expire_stale_quote_bookings(db, [booking]):
         raise HTTPException(
             status_code=400,
-            detail="Esta cotización venció tras superar las 48 horas sin confirmación y la reserva fue cancelada automáticamente.",
+            detail="Esta cotización venció porque pasó su plazo o la fecha del evento. La reserva se canceló automáticamente.",
         )
 
     assert_can_execute_action(booking, BookingAction.ACCEPT_QUOTE, current_user)
@@ -1305,17 +1369,20 @@ def update_requested_repertoire(
     current_user: User = Depends(deps.get_current_user),
     db: Session = Depends(deps.get_db),
 ):
-    """Contratista elige temas del repertorio en la fase de contrato."""
+    """El cliente elige temas del repertorio cuando quiera, hasta la hora del show."""
     booking = get_booking_or_404(db, booking_id)
     assert_booking_contractor_owner(db, booking, current_user)
 
     if booking.status not in (
         BookingStatus.accepted,
         BookingStatus.contract_pending,
-    ):
+        BookingStatus.contract_signed,
+        BookingStatus.payment_retained,
+        BookingStatus.change_pending,
+    ) or not is_pre_event(booking):
         raise HTTPException(
             status_code=400,
-            detail="Solo puedes elegir repertorio antes de confirmar el pago",
+            detail="Solo puedes elegir canciones antes de la hora del show.",
         )
 
     musician = (
@@ -1327,6 +1394,82 @@ def update_requested_repertoire(
         raise HTTPException(404, "Músico no encontrado")
 
     _set_requested_repertoire(booking, musician, payload.requested_repertoire)
+    musician_user = _load_musician_user(db, musician)
+    if musician_user and booking.status in (
+        BookingStatus.payment_retained,
+        BookingStatus.change_pending,
+    ):
+        notify_user(
+            db,
+            user=musician_user,
+            type="booking_updated",
+            title="Canciones elegidas",
+            message="El cliente eligió las canciones para el show. Revísalas en la reserva.",
+            booking_id=str(booking.id),
+        )
+    db.commit()
+    db.refresh(booking)
+    return booking
+
+
+def _reset_to_requested(db: Session, booking: Booking) -> None:
+    """Vuelve a «solicitud»: sin precio ni contrato, lista para una cotización nueva."""
+    contract = db.query(Contract).filter(Contract.booking_id == booking.id).first()
+    if contract:
+        db.delete(contract)
+    booking.price_agreed = None
+    booking.payment_mode = "platform"
+    sync_booking_platform_fee(db, booking, use_current_settings=True)
+    booking.musician_quote_notes = None
+    booking.quoted_at = None
+    booking.status = BookingStatus.requested
+
+
+@router.post("/{booking_id}/requote", response_model=BookingOut)
+def requote_expired_booking(
+    booking_id: str,
+    current_user: User = Depends(deps.get_current_user),
+    db: Session = Depends(deps.get_db),
+):
+    """«Volver a cotizar»: reabre una reserva cuya cotización venció sola, con los mismos datos."""
+    booking = get_booking_or_404(db, booking_id)
+    assert_booking_participant(db, booking, current_user)
+    db.refresh(booking, with_for_update=True)
+    if booking.status == BookingStatus.requested:
+        # La otra parte ya la reabrió.
+        return booking
+    if not can_requote(booking):
+        raise HTTPException(
+            400,
+            "Solo se puede volver a cotizar una cotización vencida cuya fecha de show aún no llega.",
+        )
+    musician = db.get(MusicianProfile, booking.musician_id, with_for_update=True)
+    if not musician:
+        raise HTTPException(404, "Músico no encontrado")
+    musician_user = _load_musician_user(db, musician)
+    if current_user.role == UserRole.contractor and (
+        musician.status != ProfileStatus.published or not musician_user or not musician_user.is_active
+    ):
+        raise HTTPException(400, "Este músico no está disponible para reservas.")
+    assert_musician_available(
+        db,
+        booking.musician_id,
+        booking.event_date,
+        booking.start_time,
+        end_time=booking.end_time,
+        exclude_booking_id=booking.id,
+    )
+    _reset_to_requested(db, booking)
+    clear_quote_expiration(booking)
+    if current_user.role == UserRole.contractor and musician_user:
+        notify_user(
+            db,
+            user=musician_user,
+            type="booking_requested",
+            title="Te piden volver a cotizar",
+            message="La cotización anterior venció y el cliente sigue interesado. Envíale un precio nuevo.",
+            booking_id=str(booking.id),
+        )
     db.commit()
     db.refresh(booking)
     return booking
@@ -1381,17 +1524,7 @@ def reopen_quote(
         exclude_booking_id=booking.id,
     )
 
-    contract = db.query(Contract).filter(Contract.booking_id == booking.id).first()
-    if contract:
-        db.delete(contract)
-
-    booking.price_agreed = None
-    booking.payment_mode = "platform"
-    from app.services.platform_payment import sync_booking_platform_fee
-    sync_booking_platform_fee(db, booking, use_current_settings=True)
-    booking.musician_quote_notes = None
-    booking.quoted_at = None
-    booking.status = BookingStatus.requested
+    _reset_to_requested(db, booking)
 
     if musician:
         musician_user = _load_musician_user(db, musician)

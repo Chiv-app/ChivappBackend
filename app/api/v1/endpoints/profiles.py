@@ -9,8 +9,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.api import deps
 from app.api.profile_helpers import (
     auto_verify_contractor_profile_if_complete,
-    auto_verify_musician_profile_if_complete,
-    demote_published_profile_if_changed,
+    apply_profile_updates,
     get_or_create_contractor_profile,
     get_or_create_musician_profile,
 )
@@ -46,11 +45,14 @@ from app.services.contract_pdf import (
     contract_html_text_length,
     generate_musician_contract_pdf,
 )
-from app.services.booking_notifications import (
-    notify_profile_needs_resubmit,
-    notify_profile_submitted,
+from app.services.profile_identity import (
+    is_identity_verified,
+    publish_profile,
+    request_identity_review,
 )
 from app.services.profile_validation import (
+    format_missing_fields,
+    missing_to_publish,
     validate_contractor_profile,
     validate_musician_profile,
 )
@@ -198,7 +200,7 @@ def _to_musician_list_out(
         gallery_images=gallery,
         videos=profile.videos or [],
         showreel_video_url=getattr(profile, "showreel_video_url", None),
-        is_verified=profile.user.is_verified,
+        is_verified=is_identity_verified(profile),
     )
 
 
@@ -295,7 +297,7 @@ def _to_musician_public_out(
         youtube_channel_url=profile.youtube_channel_url,
         spotify_url=profile.spotify_url,
         website_url=profile.website_url,
-        is_verified=profile.user.is_verified,
+        is_verified=is_identity_verified(profile),
         reviews=_musician_public_reviews(db, profile.id),
     )
 
@@ -319,6 +321,7 @@ def _validation_out(result) -> ProfileValidationOut:
         is_public=result.is_public,
         is_ensemble_only=getattr(result, 'is_ensemble_only', False),
         is_listed=getattr(result, 'is_listed', result.is_public),
+        identity_status=getattr(result, 'identity_status', None),
     )
 
 
@@ -480,6 +483,30 @@ def get_my_musician_profile_status(
     return _validation_out(validate_musician_profile(db, profile))
 
 
+def _publish_with_basics(db: Session, profile: MusicianProfile, user: User) -> None:
+    """Publica el perfil si tiene sus datos básicos. El documento se revisa aparte y no lo oculta."""
+    missing = missing_to_publish(profile)
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Completa los datos básicos antes de publicar tu perfil. Faltan: {format_missing_fields(missing)}",
+        )
+
+    # Quien no personalizó su contrato usa el contrato por defecto de Chivapp: no tiene que escribirlo.
+    if contract_html_text_length(profile.contract_template_body) < 50:
+        profile.contract_template_title = profile.contract_template_title or DEFAULT_CONTRACT_TEMPLATE_TITLE
+        profile.contract_template_body = build_default_contract_template_body()
+
+    if not (profile.slug or "").strip():
+        profile.slug = next_available_musician_slug(
+            db, profile.stage_name or user.fullname or "artista", exclude_profile_id=profile.id
+        )
+    if not (user.username or "").strip():
+        user.username = profile.slug
+
+    publish_profile(db, profile, user)
+
+
 @router.post(
     "/musician/submit",
     response_model=MusicianProfileOut,
@@ -493,28 +520,7 @@ def submit_musician_profile(
         raise HTTPException(status_code=403, detail="Solo los músicos pueden enviar su perfil")
 
     profile = _get_musician_profile_or_404(db, current_user)
-    # Quien no personalizó su contrato usa el contrato por defecto de Chivapp: no tiene que escribirlo.
-    if contract_html_text_length(profile.contract_template_body) < 50:
-        profile.contract_template_title = profile.contract_template_title or DEFAULT_CONTRACT_TEMPLATE_TITLE
-        profile.contract_template_body = build_default_contract_template_body()
-    validation = validate_musician_profile(db, profile)
-    if not validation.can_submit:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Completa tu perfil antes de enviarlo. Faltan: {', '.join(validation.missing_fields)}",
-        )
-
-    now = datetime.utcnow()
-    profile.status = ProfileStatus.pending_review
-    profile.submitted_at = now
-    profile.rejection_reason = None
-    notify_profile_submitted(
-        db,
-        user=current_user,
-        profile_role="musician",
-        profile_id=str(profile.id),
-        display_name=profile.stage_name or current_user.fullname or current_user.email,
-    )
+    _publish_with_basics(db, profile, current_user)
     db.commit()
     db.refresh(profile)
     invalidate_public_catalog_cache()
@@ -530,12 +536,10 @@ def activate_musician_basic_profile(
     current_user: User = Depends(deps.get_current_user),
     db: Session = Depends(deps.get_db),
 ):
-    """Activación express (Perfil Básico): requiere solo nombre artístico, género, ciudad y tarifa.
+    """Activación express (perfil básico): requiere solo nombre artístico, género, ciudad y tarifa.
     Autogenera usuario/slug y plantilla de contrato por defecto y deja el perfil operativo al instante
     (agenda, enlaces de pago y URL pública). Para aparecer en el catálogo público basta 1 foto.
     """
-    from app.services.profile_visibility import musician_has_price
-
     if current_user.role != UserRole.musician:
         raise HTTPException(
             status_code=403,
@@ -544,42 +548,7 @@ def activate_musician_basic_profile(
 
     profile = _get_musician_profile_or_404(db, current_user)
 
-    missing: list[str] = []
-    if not (profile.stage_name or "").strip():
-        missing.append("nombre artístico")
-    if not profile.genres:
-        missing.append("género musical")
-    if not (profile.location_city or "").strip():
-        missing.append("ciudad")
-    if not musician_has_price(profile):
-        missing.append("tarifa")
-    if missing:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Completa los datos básicos antes de activar tu perfil. Faltan: {', '.join(missing)}",
-        )
-
-    if contract_html_text_length(profile.contract_template_body) < 50:
-        profile.contract_template_title = (
-            profile.contract_template_title or DEFAULT_CONTRACT_TEMPLATE_TITLE
-        )
-        profile.contract_template_body = build_default_contract_template_body()
-
-    if not (profile.slug or "").strip():
-        profile.slug = next_available_musician_slug(
-            db, profile.stage_name or current_user.fullname or "artista", exclude_profile_id=profile.id
-        )
-    if not (current_user.username or "").strip():
-        current_user.username = profile.slug
-
-    now = datetime.utcnow()
-    profile.status = ProfileStatus.published
-    profile.submitted_at = profile.submitted_at or now
-    profile.published_at = profile.published_at or now
-    profile.rejection_reason = None
-    if current_user.is_active:
-        current_user.is_verified = True
-
+    _publish_with_basics(db, profile, current_user)
     db.commit()
     db.refresh(profile)
     invalidate_public_catalog_cache()
@@ -678,7 +647,8 @@ def create_musician_profile(
 
     db.add(profile)
     db.flush()
-    auto_verify_musician_profile_if_complete(db, profile)
+    if profile.id_document_url:
+        request_identity_review(db, profile, current_user)
     db.commit()
     db.refresh(profile)
 
@@ -729,7 +699,7 @@ def create_additional_musician_profile(
     if primary.status == ProfileStatus.draft:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Termina y envía tu primer perfil antes de agregar otro.",
+            detail="Termina y publica tu primer perfil antes de agregar otro.",
         )
     # Un solo borrador adicional a la vez: evita acumular perfiles vacíos.
     for existing in profiles[1:]:
@@ -959,26 +929,11 @@ def update_musician_profile(
         if f in updates and not _profile_values_equal(getattr(profile, f, None), updates[f])
     ]
 
-    demoted = demote_published_profile_if_changed(
+    needs_identity_review = apply_profile_updates(
         profile,
         updates,
         fullname_changed=fullname_changed,
     )
-    if demoted:
-        notify_profile_needs_resubmit(
-            db,
-            user=current_user,
-            profile_role="musician",
-            profile_id=str(profile.id),
-            reason="Actualizaste tu documento de identidad o nombre legal. Nuestro equipo revisará nuevamente tus datos.",
-        )
-        notify_profile_submitted(
-            db,
-            user=current_user,
-            profile_role="musician",
-            profile_id=str(profile.id),
-            display_name=profile.stage_name or current_user.fullname or current_user.email,
-        )
     if changed_payout_fields:
         notify_user(
             db,
@@ -1002,13 +957,11 @@ def update_musician_profile(
 
     # Documento, firma y cobro son de la persona: se copian a sus otros perfiles.
     person_updates = {k: v for k, v in updates.items() if k in PERSON_FIELDS}
-    if person_updates or fullname_changed:
+    if person_updates:
         for sibling in sibling_profiles(db, profile):
-            demote_published_profile_if_changed(
-                sibling,
-                person_updates,
-                fullname_changed=fullname_changed,
-            )
+            apply_profile_updates(sibling, person_updates)
+    if needs_identity_review:
+        request_identity_review(db, profile, current_user)
 
     videos = profile.videos or []
     showreel = getattr(profile, "showreel_video_url", None)
@@ -1036,8 +989,8 @@ def onboard_musician_profile(
 
     profile = _get_musician_profile_or_404(db, current_user)
     
-    if profile.status in (ProfileStatus.published, ProfileStatus.pending_review):
-        return profile
+    if profile.status == ProfileStatus.published:
+        return _with_public_team(db, profile)
 
     missing_onboard: list[str] = []
     if not (profile.stage_name and profile.stage_name.strip()):
@@ -1058,17 +1011,14 @@ def onboard_musician_profile(
     if not has_photo:
         missing_onboard.append("profile_image_url")
     if missing_onboard:
-        from app.services.profile_validation import format_missing_fields
-
         raise HTTPException(
             status_code=400,
             detail=f"Completa tu perfil antes de enviarlo. Faltan: {format_missing_fields(missing_onboard)}",
         )
 
-    # Si cumple todos los requisitos de publicación, se verifica y publica automáticamente;
-    # de lo contrario permanece en borrador (FE3-04).
-    if not auto_verify_musician_profile_if_complete(db, profile):
-        profile.status = ProfileStatus.draft
+    # Con sus datos básicos queda publicado; si falta la tarifa sigue en borrador.
+    if not missing_to_publish(profile):
+        _publish_with_basics(db, profile, current_user)
     db.commit()
     db.refresh(profile)
     return _with_public_team(db, profile)
@@ -1328,7 +1278,6 @@ def update_contractor_profile(
         elif raw_username is not None:
             current_user.username = None
 
-    fullname_changed = False
     if "fullname" in updates:
         raw_fullname = updates.pop("fullname")
         if raw_fullname is not None:
@@ -1338,8 +1287,6 @@ def update_contractor_profile(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="El nombre completo debe tener al menos 2 caracteres",
                 )
-            if (current_user.fullname or "").strip() != clean_fullname:
-                fullname_changed = True
             current_user.fullname = clean_fullname
 
     if "phone" in updates:
@@ -1364,7 +1311,8 @@ def update_contractor_profile(
         from app.services.uploads import assert_private_upload_owned
         assert_private_upload_owned(db, updates["id_document_url"], current_user.id, "documento de identidad")
 
-    demote_published_profile_if_changed(profile, updates)
+    for field, value in updates.items():
+        setattr(profile, field, value)
     auto_verify_contractor_profile_if_complete(db, profile)
 
     db.commit()

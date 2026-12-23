@@ -86,44 +86,18 @@ NON_DEMOTING_FIELDS = {
 SELF_SERVICE_FIELDS = frozenset({"profile_type", "group_size", "details"})
 
 
-# Campos sensibles de identidad: modificarlos en un perfil publicado lo devuelve a revisión manual.
+# Cambiar el documento exige una nueva revisión de identidad. El perfil sigue publicado.
 SENSITIVE_IDENTITY_FIELDS = frozenset({"id_document_url"})
 
 
-def demote_published_profile_if_changed(
-    profile,
-    updates: dict,
-    *,
-    fullname_changed: bool = False,
-) -> bool:
-    """Aplica updates al perfil. En perfiles publicados, solo cambiar DNI o nombre legal lo devuelve a revisión."""
-    from datetime import datetime
-
-    sensitive_changed = fullname_changed
+def apply_profile_updates(profile, updates: dict, *, fullname_changed: bool = False) -> bool:
+    """Aplica `updates` y devuelve si la identidad debe revisarse otra vez. Nunca despublica."""
+    needs_review = fullname_changed and profile.identity_status in {"approved", "pending"}
     for field, value in updates.items():
         if field in SENSITIVE_IDENTITY_FIELDS and not _profile_values_equal(getattr(profile, field, None), value):
-            sensitive_changed = True
+            needs_review = True
         setattr(profile, field, value)
-
-    if profile.status == ProfileStatus.published and sensitive_changed:
-        profile.status = ProfileStatus.pending_review
-        profile.submitted_at = datetime.utcnow()
-        profile.rejection_reason = None
-        return True
-    return False
-
-
-def demote_published_profile(profile) -> bool:
-    """Media changes no longer demote a published profile to manual review."""
-    return False
-
-
-def auto_verify_musician_profile_if_complete(db: Session, profile: MusicianProfile) -> bool:
-    """La publicación de perfiles de músico requiere revisión manual del administrador.
-
-    Conservada como firma compatible; ya no autopublica ni sobrescribe estados de moderación.
-    """
-    return False
+    return needs_review
 
 
 def auto_verify_contractor_profile_if_complete(db: Session, profile: ContractorProfile) -> bool:

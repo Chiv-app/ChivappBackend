@@ -81,6 +81,8 @@ class AdminBookingOut(BaseModel):
     status: str
     event_type: str
     event_date: date
+    # Solo si se reprogramó: con esta fecha se cuentan los días del reembolso.
+    original_event_date: date | None = None
     start_time: time
     location_address: str
     location_city: str | None
@@ -205,6 +207,10 @@ class AdminPayoutRequestOut(BaseModel):
     created_at: datetime
     processed_at: datetime | None = None
     musician_payout_info: MusicianPayoutInfoOut | None = None
+    destination: str | None = None
+    payout_reference: str | None = None
+    payout_evidence_url: str | None = None
+    rejection_reason: str | None = None
 
 
 class AdminPayoutRequestAction(BaseModel):

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy.orm import Session
@@ -69,10 +69,19 @@ class CancellationQuote:
     refund_percent: int
     refund_amount: Decimal
     rule: str
+    # Fecha con la que se cuentan los días, y si es distinta de la vigente porque se reprogramó.
+    reference_date: date | None = None
+    rescheduled: bool = False
+
+
+def refund_reference_date(booking: Booking) -> date:
+    """La fecha de la primera contratación: reprogramar no cambia los días de anticipación del reembolso."""
+    original = getattr(booking, "original_event_date", None)
+    return original if isinstance(original, date) else booking.event_date
 
 
 def days_until_event(booking: Booking) -> int:
-    return (booking.event_date - now_peru().date()).days
+    return (refund_reference_date(booking) - now_peru().date()).days
 
 
 def _retained_payments(db: Session, booking: Booking) -> list[Payment]:
@@ -164,10 +173,15 @@ def quote_cancellation(
     admin_refund_percent: int | None = None,
 ) -> CancellationQuote:
     days = days_until_event(booking)
+    reference = refund_reference_date(booking)
+    rescheduled = isinstance(getattr(booking, "original_event_date", None), date)
     paid = sum((Decimal(str(p.amount)) for p in _retained_payments(db, booking)), Decimal("0"))
 
     if paid <= 0:
-        return CancellationQuote(cancelled_by, days, Decimal("0"), Decimal("0"), 0, Decimal("0"), "Sin pagos retenidos")
+        return CancellationQuote(
+            cancelled_by, days, Decimal("0"), Decimal("0"), 0, Decimal("0"), "Sin pagos retenidos",
+            reference_date=reference, rescheduled=rescheduled,
+        )
 
     base = _refundable_base(booking, paid)
     if cancelled_by == "musician":
@@ -184,6 +198,8 @@ def quote_cancellation(
             partial_days=partial_d,
             partial_percent=partial_pct,
         )
+        if rescheduled:
+            rule = f"{rule} (contados hasta la fecha original, {reference.strftime('%d/%m/%Y')})"
 
     amount = (base * Decimal(percent) / Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
     return CancellationQuote(
@@ -194,6 +210,8 @@ def quote_cancellation(
         refund_percent=percent,
         refund_amount=min(amount, paid),
         rule=rule,
+        reference_date=reference,
+        rescheduled=rescheduled,
     )
 
 
@@ -213,6 +231,10 @@ def record_cancellation(booking: Booking, quote: CancellationQuote, *, approved:
     queda en `pending_approval`. Si cancela el admin (`approved=True`), su
     decisión ya es la aprobación y queda listo para ejecutarse.
     """
+    if getattr(booking, "pending_event_date", None) is not None:
+        from app.services.booking_lifecycle import clear_pending_changes
+
+        clear_pending_changes(booking, outcome="cancelled")
     booking.cancelled_by = quote.cancelled_by
     booking.cancelled_at = datetime.utcnow()
     booking.status = BookingStatus.cancelled

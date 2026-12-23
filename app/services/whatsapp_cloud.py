@@ -14,7 +14,9 @@ para que el cliente nunca se quede sin respuesta.
 
 from __future__ import annotations
 
+import contextvars
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -22,6 +24,42 @@ import httpx
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class WhatsAppSendError:
+    """Por qué Meta no aceptó un envío."""
+
+    http_status: int | None = None
+    code: str | None = None
+    message: str = ""
+
+
+# Resultado del último envío de este contexto (cada petición corre en el suyo). None = Meta lo aceptó.
+_LAST_SEND_ERROR: contextvars.ContextVar[WhatsAppSendError | None] = contextvars.ContextVar(
+    "whatsapp_last_send_error", default=None
+)
+
+
+def reset_send_error() -> None:
+    _LAST_SEND_ERROR.set(None)
+
+
+def last_send_error() -> WhatsAppSendError | None:
+    return _LAST_SEND_ERROR.get()
+
+
+def _parse_send_error(resp: httpx.Response) -> WhatsAppSendError:
+    code: str | None = None
+    message = ""
+    try:
+        error = (resp.json() or {}).get("error") or {}
+        code = str(error["code"]) if error.get("code") is not None else None
+        details = error.get("error_data") if isinstance(error.get("error_data"), dict) else {}
+        message = str(details.get("details") or error.get("message") or "")
+    except Exception:
+        message = ""
+    return WhatsAppSendError(http_status=resp.status_code, code=code, message=message[:300])
 
 
 def _graph_messages_url(phone_number_id: str) -> str:
@@ -37,6 +75,7 @@ def _post_whatsapp_payload(
     timeout: float = 15.0,
 ) -> bool:
     if not phone_number_id or not access_token:
+        _LAST_SEND_ERROR.set(WhatsAppSendError(code="token_missing", message="El canal no tiene un acceso válido."))
         return False
     try:
         with httpx.Client(timeout=timeout) as client:
@@ -55,10 +94,13 @@ def _post_whatsapp_payload(
                     resp.status_code,
                     (resp.text or "")[:300],
                 )
+                _LAST_SEND_ERROR.set(_parse_send_error(resp))
                 return False
+            _LAST_SEND_ERROR.set(None)
             return True
     except Exception as exc:
         logger.warning("Fallo enviando mensaje a WhatsApp Cloud API: %s", exc)
+        _LAST_SEND_ERROR.set(WhatsAppSendError(code="network", message="No se pudo contactar a WhatsApp."))
         return False
 
 

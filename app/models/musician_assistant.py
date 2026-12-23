@@ -94,9 +94,10 @@ class MusicianWhatsAppChannel(Base):
 
     is_active = Column(Boolean, nullable=False, default=True, server_default=text("true"))
     auto_pause_on_human_reply = Column(Boolean, nullable=False, default=True, server_default=text("true"))
-    # Por defecto protege a los integrantes de la agrupación para no responderles como clientes.
-    ignore_ensemble_members = Column(Boolean, nullable=False, default=True, server_default=text("true"))
-    ignore_personal_chats = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    # El asistente responde a todos salvo a `ignored_phones`. Saltar a los integrantes es un ajuste explícito del músico.
+    ignore_ensemble_members = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    # Sin uso: el filtro por palabras de chats personales se retiró. La columna queda por compatibilidad.
+    ignore_personal_chats = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     ignored_phones = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
     ignored_contact_labels = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
 
@@ -106,6 +107,13 @@ class MusicianWhatsAppChannel(Base):
     sim_calls_limit_override = Column(Integer, nullable=True)
     admin_paused = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     admin_pause_reason = Column(String(255), nullable=True)
+
+    # Último error de Meta al enviar (null = el último envío salió bien). `last_error_notified_at` evita avisar dos veces.
+    last_error_kind = Column(String(16), nullable=True)  # "access" | "other"
+    last_error_code = Column(String(32), nullable=True)
+    last_error_message = Column(String(300), nullable=True)
+    last_error_at = Column(UTCDateTime, nullable=True)
+    last_error_notified_at = Column(UTCDateTime, nullable=True)
 
     connected_at = Column(UTCDateTime, nullable=True)
     created_at = Column(UTCDateTime, default=datetime.utcnow)
@@ -170,7 +178,8 @@ class AssistantConversation(Base):
     client_phone = Column(String(40), nullable=True, index=True)
     client_name = Column(String(120), nullable=True)
 
-    # "bot_active" | "paused_by_musician" | "needs_musician" | "link_sent" | "ignored_personal"
+    # "bot_active" | "paused_by_musician" | "needs_musician" | "link_sent" | "ignored_personal" (número bloqueado o
+    # integrante que el músico decidió saltar; se vuelve a evaluar en cada mensaje)
     status = Column(String(32), nullable=False, default="bot_active", server_default=text("'bot_active'"))
     escalation_reason = Column(String(255), nullable=True)
     # Pausa por intervención del músico: el asistente vuelve solo al pasar esta hora (UTC). Null = sin vencimiento.
@@ -230,6 +239,8 @@ class AssistantPendingQuestion(Base):
         ForeignKey("assistant_conversation.id", ondelete="SET NULL"),
         nullable=True,
     )
+    # Todos los chats que hicieron la misma pregunta (ids como texto): al responder se les contesta a cada uno.
+    conversation_ids = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
     question = Column(String(300), nullable=False)
     context = Column(Text, nullable=True)
     asked_count = Column(Integer, nullable=False, default=1, server_default=text("1"))

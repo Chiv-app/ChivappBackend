@@ -12,7 +12,7 @@ from app.schemas.musician_search import (
     MusicianSearchFilters,
     MusicianSearchResult,
 )
-from app.services.availability_match import matching_slots
+from app.services.availability_match import busy_intervals_by_musician, is_free_on_date, matching_slots
 from app.services.public_cache import get_or_set_json, make_cache_key
 from app.services.profile_visibility import (
     is_musician_listed_publicly,
@@ -155,6 +155,8 @@ def _execute_musician_search(
 
     # WP-12: Batch load slots when filtering by available_date (evita N+1).
     slots_by_musician: dict = {}
+    busy_by_musician: dict = {}
+    earliest_minute = 0
     if filters.available_date is not None:
         slot_rows = (
             db.query(MusicianAvailability)
@@ -164,6 +166,10 @@ def _execute_musician_search(
         )
         for s_row in slot_rows:
             slots_by_musician.setdefault(s_row.musician_id, []).append(s_row)
+        busy_by_musician = busy_intervals_by_musician(db, musicians, filters.available_date)
+        now = now_peru()
+        if filters.available_date == now.date():
+            earliest_minute = now.hour * 60 + now.minute
 
     # WP-12: Batch load main image per musician in a single query (evita N+1).
     main_image_by_musician: dict = {}
@@ -185,7 +191,16 @@ def _execute_musician_search(
     for m in musicians:
         if filters.available_date is not None:
             slots = slots_by_musician.get(m.id, [])
-            if slots and not matching_slots(slots, filters.available_date):
+            day_slots = matching_slots(slots, filters.available_date, filters.available_time)
+            if slots and not day_slots:
+                continue
+            # Quien ya tiene un show que no le deja hueco ese día no puede atender el evento.
+            if not is_free_on_date(
+                day_slots,
+                busy_by_musician.get(m.id, []),
+                start_time=filters.available_time,
+                earliest_minute=earliest_minute,
+            ):
                 continue
             # Quien pide más antelación de la que queda hasta el evento no puede atenderlo.
             notice_days = NOTICE_DAYS.get((m.details or {}).get("notice", ""), 0)
@@ -205,7 +220,7 @@ def _execute_musician_search(
                 rating_avg=float(m.rating_avg) if m.rating_avg is not None else None,
                 rating_count=int(m.rating_count) if m.rating_count is not None else None,
                 main_image_url=main_image_by_musician.get(m.id) or m.profile_image_url,
-                is_verified=m.user.is_verified,
+                is_verified=m.identity_status == "approved",
                 profile_type=m.profile_type or "solo",
                 group_size=m.group_size,
             )

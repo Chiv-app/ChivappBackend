@@ -12,7 +12,11 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api import deps
-from app.api.v1.endpoints.assistant import _assert_musician_user, _resolve_target_profile
+from app.api.v1.endpoints.assistant import (
+    _assert_musician_user,
+    _resolve_target_profile,
+    deliver_musician_message,
+)
 from app.models.musician_assistant import (
     AssistantKnowledgeEntry,
     AssistantPendingQuestion,
@@ -25,6 +29,8 @@ from app.schemas.assistant import (
     KnowledgeExtractIn,
     KnowledgeExtractOut,
     PendingAnswerIn,
+    PendingAnswerOut,
+    PendingClientOut,
     PendingQuestionOut,
     PreviewCompareIn,
     PreviewQuoteIn,
@@ -33,6 +39,7 @@ from app.schemas.assistant import (
     ReadinessOut,
 )
 from app.services import assistant_training as training
+from app.services.whatsapp_channel_health import is_reply_window_open, reply_window_expires_at
 from app.services.musician_assistant import get_or_create_assistant_config, get_or_create_whatsapp_channel
 
 router = APIRouter(tags=["Musician AI Assistant Training"])
@@ -165,10 +172,31 @@ def list_pending(
 ):
     _assert_musician_user(current_user)
     profile = _resolve_target_profile(db, current_user, profile_id)
-    return training.list_open_pending(db, profile.id)
+    return [
+        PendingQuestionOut(
+            id=pending.id,
+            question=pending.question,
+            context=pending.context,
+            asked_count=pending.asked_count,
+            status=pending.status,
+            conversation_id=pending.conversation_id,
+            created_at=pending.created_at,
+            clients=[
+                PendingClientOut(
+                    conversation_id=conv.id,
+                    client_name=conv.client_name,
+                    channel=conv.channel,
+                    can_reply=is_reply_window_open(conv),
+                    reply_window_expires_at=reply_window_expires_at(conv),
+                )
+                for conv in training.pending_conversations(db, pending, current_user.id)
+            ],
+        )
+        for pending in training.list_open_pending(db, profile.id)
+    ]
 
 
-@router.post("/assistant/pending/{pending_id}/answer", response_model=KnowledgeEntryOut, status_code=201)
+@router.post("/assistant/pending/{pending_id}/answer", response_model=PendingAnswerOut, status_code=201)
 def answer_pending(
     pending_id: UUID,
     payload: PendingAnswerIn,
@@ -176,16 +204,33 @@ def answer_pending(
     db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_user),
 ):
-    """Responde una duda: la respuesta queda como conocimiento y la duda se cierra."""
+    """Responde una duda: queda como conocimiento y la duda se cierra. Con `reply_to_client` también se la envía a los
+    clientes que preguntaron; si WhatsApp no lo permite, la enseñanza se guarda igual y se dice por qué."""
     _assert_musician_user(current_user)
     profile = _resolve_target_profile(db, current_user, profile_id)
     pending = _own_pending(db, profile.id, pending_id)
     if training.is_contract_topic(pending.question):
         raise HTTPException(status_code=422, detail=CONTRACT_TOPIC_MESSAGE)
+    clients = [c for c in training.pending_conversations(db, pending, current_user.id) if c.channel == "whatsapp"]
     entry = training.answer_pending(db, profile, pending, payload.answer)
     db.commit()
     db.refresh(entry)
-    return entry
+    result = PendingAnswerOut.model_validate(entry)
+    if not payload.reply_to_client:
+        return result
+    if not clients:
+        result.client_notice = "Esta duda no viene de un chat de WhatsApp, así que no hay a quién enviársela."
+        return result
+    for conv in clients:
+        try:
+            deliver_musician_message(db, current_user, conv, payload.answer.strip())
+            db.commit()
+            result.clients_sent += 1
+        except HTTPException as exc:
+            db.rollback()
+            result.clients_failed += 1
+            result.client_notice = str(exc.detail)
+    return result
 
 
 @router.post("/assistant/pending/{pending_id}/dismiss", status_code=204)

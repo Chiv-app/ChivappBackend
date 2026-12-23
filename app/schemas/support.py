@@ -30,6 +30,10 @@ class AdminSupportTicketOut(SupportTicketOut):
     submitted_ip: str | None
     submitted_user_agent: str | None
     submitted_path: str | None
+    # Último intento de correo con la respuesta: sent | failed | skipped | None (sin intento).
+    email_status: str | None = None
+    # True si la respuesta también le llegó como notificación dentro de la app.
+    notified_in_app: bool = False
 
 
 class SupportTicketRespond(BaseModel):

@@ -1,4 +1,5 @@
 from datetime import date, time, datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
@@ -287,6 +288,9 @@ class CancellationQuoteOut(BaseModel):
     refund_percent: int
     refund_amount: Decimal
     rule: str
+    # Fecha con la que se cuentan los días de anticipación (la original si la reserva se reprogramó)
+    reference_date: date | None = None
+    rescheduled: bool = False
 
 
 class BookingEventChangeRequest(BaseModel):
@@ -305,6 +309,47 @@ class BookingChangeDecision(BaseModel):
     accept: bool
     # Pago único (100%): si se envía, debe coincidir con el precio actual.
     price_agreed: Decimal | None = Field(default=None, gt=0)
+    # Solo para una propuesta de fecha: a cuál se responde (el change_requested_at que vio la persona).
+    change_requested_at: datetime | None = None
+
+
+class BookingRescheduleRequest(BaseModel):
+    event_date: date
+    start_time: time
+    # Sin hora de fin se conserva la duración actual.
+    end_time: time | None = None
+    notes: str | None = Field(default=None, max_length=500)
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def whole_minutes(cls, value: time | None) -> time | None:
+        return value.replace(second=0, microsecond=0, tzinfo=None) if value is not None else None
+
+
+class BookingRescheduleCheckOut(BaseModel):
+    available: bool
+    reason: str | None = None
+    event_date: date
+    start_time: time
+    end_time: time | None = None
+    # Solo para el artista: tiene algo en su Google Calendar a esa hora (avisa, no impide).
+    google_busy: bool = False
+
+
+class BookingDateChangeOut(BaseModel):
+    """Una propuesta de fecha ya cerrada."""
+
+    requested_by: str | None = None
+    requested_at: datetime
+    decided_at: datetime
+    outcome: Literal["accepted", "rejected", "withdrawn", "expired", "cancelled"]
+    notes: str | None = None
+    from_date: date
+    from_start: time
+    from_end: time | None = None
+    to_date: date
+    to_start: time
+    to_end: time | None = None
 
 
 class BookingMessageCreate(BaseModel):
@@ -370,11 +415,7 @@ class BookingFinalReviewCreate(BaseModel):
         comment = (self.comment or "").strip()
         if self.rating is None:
             raise ValueError("La reseña final requiere una calificación.")
-        if len(comment) < 10:
-            raise ValueError(
-                "La reseña final requiere un comentario de al menos 10 caracteres."
-            )
-        self.comment = comment
+        self.comment = comment or None
         return self
 
 
@@ -413,6 +454,37 @@ class BookingReviewOut(BaseModel):
 class ContractorRecommendationCreate(BaseModel):
     rating: int = Field(ge=1, le=5)
     comment: str = Field(min_length=10, max_length=2000)
+
+
+class BookingCloseShow(BaseModel):
+    """«Cerrar y calificar» del músico: una sola acción cuando el show ya terminó."""
+
+    rating: int = Field(ge=1, le=5)
+    comment: str | None = Field(default=None, max_length=2000)
+
+
+class BookingShowProblem(BaseModel):
+    """«Tuve un problema» del músico al cerrar el show."""
+
+    kind: Literal["not_performed", "client_changed", "other"]
+    details: str = Field(min_length=10, max_length=2000)
+
+    @field_validator("details")
+    @classmethod
+    def clean_details(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 10:
+            raise ValueError("Cuéntanos qué pasó en al menos 10 caracteres.")
+        return cleaned
+
+
+class OtherProfilePendingOut(BaseModel):
+    """Reservas por atender en otro perfil de la misma persona."""
+
+    profile_id: UUID
+    profile_name: str
+    pending_count: int
+    booking_id: UUID
 
 
 class ContractorRecommendationOut(BaseModel):
@@ -485,6 +557,16 @@ class BookingOut(BaseModel):
     pending_price_agreed: Decimal | None = None
     change_requested_by: str | None = None
     change_requested_at: datetime | None = None
+    # Reprogramación: propuesta abierta, fecha original e historial
+    pending_event_date: date | None = None
+    pending_start_time: time | None = None
+    pending_end_time: time | None = None
+    change_expires_at: datetime | None = None
+    original_event_date: date | None = None
+    original_start_time: time | None = None
+    original_end_time: time | None = None
+    date_changes: list[BookingDateChangeOut] = Field(default_factory=list)
+    can_reschedule: bool = False
     status: BookingStatus
     calendar_event_id: str | None = None
     created_at: datetime
@@ -507,8 +589,25 @@ class BookingOut(BaseModel):
     # WP-15: Etapa visible unificada y lista de acciones permitidas desde el estado actual
     visible_stage: str | None = None
     allowed_actions: list[str] = Field(default_factory=list)
+    # «Válida hasta» de la cotización y si, ya vencida, se puede volver a cotizar
+    quote_expires_at: datetime | None = None
+    can_requote: bool = False
+    # Fin del show y hora límite del cliente para reclamar (24 h después)
+    event_ends_at: datetime | None = None
+    claim_deadline_at: datetime | None = None
+    can_claim: bool = False
+    # protected | claim_window | in_review | payout_pending | paid_to_artist | refund_pending | refunded
+    money_state: str | None = None
+    # «Por atender», calculado una sola vez para resumen, listas y operaciones
+    needs_client_action: bool = False
+    needs_musician_action: bool = False
 
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("date_changes", mode="before")
+    @classmethod
+    def coerce_date_changes(cls, value):
+        return value if isinstance(value, list) else []
 
     @field_validator("requested_repertoire", mode="before")
     @classmethod

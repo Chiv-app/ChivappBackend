@@ -153,6 +153,33 @@ def match_faq(entries: list[Any], message: str) -> Any | None:
 # --- Dudas pendientes ---
 
 
+def _add_pending_client(pending: AssistantPendingQuestion, conversation: Any) -> None:
+    """Recuerda qué chats esperan esta respuesta, para poder contestarles a todos al resolver la duda."""
+    conversation_id = getattr(conversation, "id", None)
+    if conversation_id is None:
+        return
+    ids = list(pending.conversation_ids or [])
+    if str(conversation_id) not in ids:
+        pending.conversation_ids = [*ids, str(conversation_id)][-50:]
+
+
+def pending_conversations(db: Session, pending: AssistantPendingQuestion, user_id: Any) -> list[AssistantConversation]:
+    """Chats del músico que esperan la respuesta a esta duda (las dudas antiguas solo guardaban el primero)."""
+    from uuid import UUID
+
+    ids = {str(i) for i in (pending.conversation_ids or [])}
+    if pending.conversation_id:
+        ids.add(str(pending.conversation_id))
+    if not ids:
+        return []
+    return (
+        db.query(AssistantConversation)
+        .filter(AssistantConversation.id.in_([UUID(i) for i in ids]), AssistantConversation.user_id == user_id)
+        .order_by(AssistantConversation.last_message_at.desc())
+        .all()
+    )
+
+
 def register_pending_question(
     db: Session, profile: Any, conversation: Any, question: str, context: str | None = None
 ) -> AssistantPendingQuestion:
@@ -165,6 +192,7 @@ def register_pending_question(
     ):
         if _norm(pending.question) == _norm(clean):
             pending.asked_count = int(pending.asked_count or 1) + 1
+            _add_pending_client(pending, conversation)
             db.flush()
             return pending
     pending = AssistantPendingQuestion(
@@ -175,6 +203,7 @@ def register_pending_question(
         asked_count=1,
         status="open",
     )
+    _add_pending_client(pending, conversation)
     db.add(pending)
     db.flush()
     return pending
@@ -217,6 +246,10 @@ SNAPSHOT_FIELDS = (
     ("max_discount_amount", "el descuento en soles"),
     ("max_discount_percent", "el descuento en porcentaje"),
     ("escalation_rules", "las reglas de derivación"),
+    ("negotiation_rules", "la negociación"),
+    ("coverage_center_lat", "el punto base"),
+    ("coverage_center_lng", "el punto base"),
+    ("coverage_rings", "los radios de cobertura"),
 )  # fmt: skip
 _NUMERIC_FIELDS = {
     "additional_hour_price",
@@ -234,12 +267,17 @@ def snapshot_config(config: Any) -> dict[str, Any]:
         value = getattr(config, field, None)
         if field in _NUMERIC_FIELDS:
             value = float(value) if value is not None else None
-        elif field in {"packages", "zone_surcharges", "voice_examples"}:
+        elif field in {"packages", "zone_surcharges", "voice_examples", "coverage_rings"}:
             value = list(value or [])
-        elif field == "escalation_rules":
+        elif field in {"escalation_rules", "negotiation_rules"}:
             value = dict(value or {})
         snapshot[field] = value
     return snapshot
+
+
+def same_snapshot(old: dict[str, Any] | None, new: dict[str, Any]) -> bool:
+    """Compara solo los campos que la versión guardó (las antiguas no incluían negociación ni cobertura)."""
+    return bool(old) and all(new.get(field) == value for field, value in (old or {}).items())
 
 
 def _last_version(db: Session, profile_id: Any) -> AssistantConfigVersion | None:
@@ -255,13 +293,22 @@ def record_version(db: Session, profile: Any, config: Any, label: str | None = N
     """Guarda una versión si la configuración cambió desde la última. None = no hubo cambios."""
     snapshot = snapshot_config(config)
     last = _last_version(db, profile.id)
-    if last is not None and last.snapshot == snapshot:
+    if last is not None and same_snapshot(last.snapshot, snapshot):
+        if set(last.snapshot) != set(snapshot):
+            last.snapshot = snapshot  # versión antigua: se completa con los campos que no guardaba
+            db.flush()
         return None
     if label is None:
         if last is None:
             label = "Versión inicial"
         else:
-            changed = [name for field, name in SNAPSHOT_FIELDS if (last.snapshot or {}).get(field) != snapshot.get(field)]
+            changed = list(
+                dict.fromkeys(
+                    name
+                    for field, name in SNAPSHOT_FIELDS
+                    if field in (last.snapshot or {}) and last.snapshot[field] != snapshot.get(field)
+                )
+            )
             label = "Cambiaste " + ", ".join(changed[:4]) + ("…" if len(changed) > 4 else "")
     version = AssistantConfigVersion(
         profile_id=profile.id,
@@ -329,7 +376,7 @@ def compute_readiness(db: Session, profile: Any, config: Any, channel: Any) -> d
         item(
             "pricing",
             "Paquetes, zonas y recargos",
-            f"{packages} paquetes y {zones} zonas configurados.",
+            f"{packages} {'paquete' if packages == 1 else 'paquetes'} y {zones} {'zona' if zones == 1 else 'zonas'}.",
             (0.5 if packages else 0) + (0.5 if zones else 0),
             25,
         ),
@@ -372,6 +419,14 @@ def config_like(profile: Any, payload: Any | None, saved: Any) -> Any:
         special_date_surcharge_percent=payload.special_date_surcharge_percent,
         max_discount_amount=payload.max_discount_amount,
         max_discount_percent=payload.max_discount_percent,
+        negotiation_rules=(
+            payload.negotiation_rules.model_dump() if payload.negotiation_rules is not None else saved.negotiation_rules
+        ),
+        coverage_center_lat=payload.coverage_center_lat if payload.coverage_center_lat is not None else saved.coverage_center_lat,
+        coverage_center_lng=payload.coverage_center_lng if payload.coverage_center_lng is not None else saved.coverage_center_lng,
+        coverage_rings=(
+            [r.model_dump() for r in payload.coverage_rings] if payload.coverage_rings is not None else saved.coverage_rings
+        ),
     )
 
 

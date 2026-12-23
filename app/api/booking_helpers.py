@@ -87,6 +87,22 @@ def serialize_booking_out(
             "cancellation_refund_amount": None,
             "cancellation_refund_status": None,
             "pending_price_agreed": None,
+            "money_state": None,
+            "quote_expires_at": None,
+            "claim_deadline_at": None,
+            "can_requote": False,
+            "can_claim": False,
+            # La propuesta de fecha es entre el líder y el cliente: al integrante se le avisa si se acepta.
+            "pending_change_notes": None,
+            "pending_event_date": None,
+            "pending_start_time": None,
+            "pending_end_time": None,
+            "change_expires_at": None,
+            "date_changes": [],
+            "can_reschedule": False,
+            "needs_client_action": False,
+            "needs_musician_action": member_invite_status == "pending"
+            and booking.status not in (BookingStatus.completed, BookingStatus.cancelled),
         }
         if viewer_role == "member"
         else {}

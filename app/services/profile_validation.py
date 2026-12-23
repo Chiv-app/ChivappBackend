@@ -67,6 +67,7 @@ class ProfileValidationResult:
     is_ensemble_only: bool = False
     # Aparece en búsquedas y listados (publicado, verificado y con ciudad y tarifa).
     is_listed: bool = True
+    identity_status: str | None = None
 
     @property
     def missing_fields(self) -> list[str]:
@@ -88,6 +89,20 @@ def _has_social_link(profile: MusicianProfile) -> bool:
         profile.website_url,
     ]
     return any(link and link.strip() for link in links)
+
+
+def missing_to_publish(profile: MusicianProfile) -> list[str]:
+    """Datos básicos sin los que un perfil no se publica. El documento no está: solo da la etiqueta «Verificado»."""
+    missing: list[str] = []
+    if not (profile.stage_name or "").strip():
+        missing.append("stage_name")
+    if not profile.genres:
+        missing.append("genres")
+    if not (profile.location_city or "").strip():
+        missing.append("location_city")
+    if not musician_has_price(profile):
+        missing.append("price")
+    return missing
 
 
 def validate_musician_profile(db: Session, profile: MusicianProfile) -> ProfileValidationResult:
@@ -234,7 +249,7 @@ def validate_musician_profile(db: Session, profile: MusicianProfile) -> ProfileV
             "Documento de identidad",
             not documents_missing,
             documents_missing,
-            required=True,
+            required=False,
         ),
         ValidationStep(
             9,
@@ -251,7 +266,7 @@ def validate_musician_profile(db: Session, profile: MusicianProfile) -> ProfileV
         (step.id for step in required_steps if not step.completed),
         next((step.id for step in steps if not step.completed), len(steps) + 1),
     )
-    can_submit = all(step.completed for step in required_steps)
+    can_submit = not missing_to_publish(profile)
 
     return ProfileValidationResult(
         status=profile.status,
@@ -263,6 +278,7 @@ def validate_musician_profile(db: Session, profile: MusicianProfile) -> ProfileV
         is_public=is_profile_public(profile),
         is_ensemble_only=getattr(profile, 'is_ensemble_only', False),
         is_listed=is_profile_public(profile) and musician_has_city_and_price(profile),
+        identity_status=profile.identity_status or "none",
     )
 
 

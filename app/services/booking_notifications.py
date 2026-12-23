@@ -95,6 +95,31 @@ def mark_admin_notifications_read(
     return int(query.update({Notification.is_read: True}, synchronize_session=False) or 0)
 
 
+def notify_quote_expired(db: Session, booking) -> None:
+    """Avisa a ambas partes que la cotización venció (se llama al detectarlo, no hay tareas programadas)."""
+    parties = (
+        (
+            booking.contractor.user if booking.contractor else None,
+            "La cotización venció sin confirmarse. Si todavía quieres contratar, pide que te vuelvan a cotizar.",
+        ),
+        (
+            booking.musician.user if booking.musician else None,
+            "Tu cotización venció sin que el cliente la confirme. Si sigue en pie, puedes volver a cotizar.",
+        ),
+    )
+    for user, message in parties:
+        if user is None:
+            continue
+        notify_user(
+            db,
+            user=user,
+            type="booking_quote_expired",
+            title="Cotización vencida",
+            message=message,
+            booking_id=str(booking.id),
+        )
+
+
 def notify_booking_created(db: Session, musician_user: User, booking_id: str) -> None:
     notify_user(
         db,
@@ -904,15 +929,23 @@ def notify_profile_submitted(
         db,
         user=user,
         type="profile_submitted",
-        title="Perfil enviado a revisión",
-        message="Recibimos tu solicitud de verificación. Te avisaremos cuando un administrador la revise.",
+        title="Documento en revisión" if profile_role == "musician" else "Perfil enviado a revisión",
+        message=(
+            "Recibimos tu documento. Mientras lo revisamos, tu perfil sigue publicado y puedes recibir reservas."
+            if profile_role == "musician"
+            else "Recibimos tu solicitud de verificación. Te avisaremos cuando un administrador la revise."
+        ),
         meta={"profile_id": profile_id, "profile_role": profile_role},
     )
     notify_admins(
         db,
         type="profile_review_requested",
         title=f"Nueva verificación de {role_label}",
-        message=f"{display_name} envió su perfil de {role_label} para revisión.",
+        message=(
+            f"{display_name} subió su documento de identidad para revisión."
+            if profile_role == "musician"
+            else f"{display_name} envió su perfil de {role_label} para revisión."
+        ),
         meta={"profile_id": profile_id, "profile_role": profile_role},
     )
 
@@ -929,8 +962,12 @@ def notify_profile_approved(
         db,
         user=user,
         type="profile_approved",
-        title="Perfil verificado",
-        message=f"Tu perfil de {role_label} fue aprobado. Ya puedes usar todas las funciones de la plataforma.",
+        title="Identidad verificada" if profile_role == "musician" else "Perfil verificado",
+        message=(
+            "Aprobamos tu documento. Tu perfil ya muestra la etiqueta «Verificado»."
+            if profile_role == "musician"
+            else f"Tu perfil de {role_label} fue aprobado. Ya puedes usar todas las funciones de la plataforma."
+        ),
         meta={"profile_id": profile_id, "profile_role": profile_role},
     )
 
@@ -977,8 +1014,12 @@ def notify_profile_rejected(
         db,
         user=user,
         type="profile_rejected",
-        title="Perfil rechazado",
-        message=f"Tu perfil necesita correcciones: {reason}",
+        title="No pudimos verificar tu documento" if profile_role == "musician" else "Perfil rechazado",
+        message=(
+            f"Motivo: {reason} Sube tu documento otra vez. Tu perfil sigue publicado."
+            if profile_role == "musician"
+            else f"Tu perfil necesita correcciones: {reason}"
+        ),
         meta={
             "profile_id": profile_id,
             "profile_role": profile_role,

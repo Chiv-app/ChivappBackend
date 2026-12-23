@@ -14,6 +14,7 @@ from app.api.v1.endpoints import (
     uploads,
     admin,
     admin_email,
+    admin_treasury,
     ensemble_members,
     booking_location,
     support,
@@ -43,6 +44,7 @@ api_router.include_router(musician_search.router)
 api_router.include_router(uploads.router)
 api_router.include_router(admin.router)
 api_router.include_router(admin_email.router)
+api_router.include_router(admin_treasury.router)
 api_router.include_router(ensemble_members.router)
 api_router.include_router(support.router)
 api_router.include_router(calendar_auth.router, prefix="/calendar-auth", tags=["calendar-auth"])

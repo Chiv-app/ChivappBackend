@@ -9,13 +9,13 @@ from app.api.booking_helpers import parse_uuid
 from app.models.user import User, UserRole
 from app.models.musician_profile import MusicianProfile
 from app.models.musician_availability import MusicianAvailability
-from app.models.profile_status import ProfileStatus
 from app.schemas.availability import (
     AvailabilityCreate,
     AvailabilityUpdate,
     AvailabilityOut,
 )
 from app.services.availability_match import list_musician_slots
+from app.services.profile_visibility import is_profile_public
 
 router = APIRouter(prefix="/availability", tags=["Musician Availability"])
 
@@ -86,7 +86,7 @@ def list_public_musician_availability(
 ):
     """Disponibilidad semanal de un músico publicado (para calendario de reserva)."""
     musician = db.get(MusicianProfile, parse_uuid(musician_id, "musician_id"))
-    if not musician or musician.status != ProfileStatus.published:
+    if not musician or not is_profile_public(musician):
         raise HTTPException(404, "Músico no encontrado")
 
     return list_musician_slots(db, musician.id)

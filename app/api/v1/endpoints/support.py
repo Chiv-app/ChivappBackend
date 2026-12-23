@@ -7,6 +7,7 @@ from app.core.limiter import get_client_ip, limiter
 from app.models.support_ticket import SupportTicket
 from app.models.user import User
 from app.schemas.support import SupportTicketCreate, SupportTicketOut
+from app.services.support_replies import notify_admins_new_ticket
 
 router = APIRouter(prefix="/support", tags=["Support"])
 
@@ -35,6 +36,8 @@ def create_support_ticket(
         submitted_path=payload.page_path,
     )
     db.add(ticket)
+    db.flush()
+    notify_admins_new_ticket(db, ticket)
     db.commit()
     db.refresh(ticket)
     return ticket

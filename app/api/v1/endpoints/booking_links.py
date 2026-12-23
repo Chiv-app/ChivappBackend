@@ -595,7 +595,26 @@ def send_identity_otp(
     user = db.query(User).filter(func.lower(User.email) == email).first()
     
     if user and user.is_active and user.role != UserRole.admin:
+        from app.models.email_log import EmailLog
+
+        started_at = datetime.utcnow()
         generate_and_send_login_otp(db, user)
+        delivery = (
+            db.query(EmailLog.status)
+            .filter(
+                EmailLog.user_id == user.id,
+                EmailLog.template_slug == "login_otp",
+                EmailLog.created_at >= started_at,
+            )
+            .order_by(EmailLog.created_at.desc())
+            .first()
+        )
+        if delivery is not None and delivery[0] == "failed":
+            # No se promete un código que no salió. La espera entre envíos se conserva para evitar abusos.
+            raise HTTPException(
+                status_code=502,
+                detail="No pudimos enviar el código a tu correo. Inténtalo de nuevo en un minuto.",
+            )
     return {"message": "OTP enviado"}
 
 

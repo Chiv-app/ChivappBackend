@@ -170,6 +170,8 @@ class BookingMemberPayoutItem(BaseModel):
 class BookingMemberPayoutUpdate(BaseModel):
     items: list[BookingMemberPayoutItem] = Field(default_factory=list)
     lock: bool = False
+    # Integrantes a los que ya se les pagó: se confirman y se marcan en la misma operación.
+    paid_member_ids: list[UUID] = Field(default_factory=list)
 
 
 class BookingMemberPayoutOut(BaseModel):

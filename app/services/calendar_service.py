@@ -5,7 +5,7 @@ import html
 import logging
 import os
 import json
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -14,6 +14,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 from app.core.config import settings
+from app.core.timezone import combine_peru_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -428,7 +429,7 @@ def cancel_booking_calendar_event(db, booking, musician_user=None) -> bool:
 
 
 def update_booking_calendar_event(db, booking) -> bool:
-    """Actualiza la ubicación/descripción de los eventos existentes en Google Calendar tras un cambio."""
+    """Actualiza el lugar, la fecha y la hora de los eventos existentes en Google Calendar tras un cambio."""
     raw_event_id = getattr(booking, "calendar_event_id", None)
     if not raw_event_id:
         return False
@@ -441,6 +442,14 @@ def update_booking_calendar_event(db, booking) -> bool:
     patch_body = {
         "location": f"{booking.location_address or ''}, {booking.location_reference or ''}, {booking.location_city or ''}".strip(", "),
     }
+    if isinstance(getattr(booking, "event_date", None), date) and isinstance(booking.start_time, time):
+        starts = combine_peru_datetime(booking.event_date, booking.start_time)
+        # Mismas reglas que al crear el evento: sin hora de fin dura 1 h.
+        ends = combine_peru_datetime(booking.event_date, booking.end_time) if booking.end_time else starts + timedelta(hours=1)
+        if ends <= starts:
+            ends += timedelta(days=1)
+        patch_body["start"] = {"dateTime": starts.isoformat(), "timeZone": "America/Lima"}
+        patch_body["end"] = {"dateTime": ends.isoformat(), "timeZone": "America/Lima"}
     updated = False
     try:
         musician_user = None

@@ -33,6 +33,8 @@ class ProfileValidationOut(BaseModel):
     is_public: bool
     is_ensemble_only: bool = False
     is_listed: bool = True
+    # Solo músicos: none, pending, approved o rejected.
+    identity_status: str | None = None
 
 
 class ProfileReviewAction(BaseModel):
@@ -373,6 +375,10 @@ class MusicianProfileOut(MusicianProfileBase):
     submitted_at: datetime | None = None
     published_at: datetime | None = None
     rejection_reason: str | None = None
+    # Verificación del documento, independiente de la publicación: none, pending, approved o rejected.
+    identity_status: str = "none"
+    identity_rejection_reason: str | None = None
+    identity_submitted_at: datetime | None = None
     price_per_hour: Decimal | None = None
     price_per_event: Decimal | None = None
     rating_avg: float | None = None
@@ -431,6 +437,7 @@ class MusicianProfileSummaryOut(BaseModel):
     profile_type: str = "solo"
     group_size: str | None = None
     status: ProfileStatus
+    identity_status: str = "none"
     is_primary: bool = False
     profile_image_url: str | None = None
 

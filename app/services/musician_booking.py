@@ -201,7 +201,7 @@ def create_musician_booking(
     if musician.status != ProfileStatus.published or not musician_user.is_verified:
         raise HTTPException(
             status_code=403,
-            detail="Tu perfil de músico debe estar verificado para crear contratas",
+            detail="Publica tu perfil para crear contratas",
         )
 
     if contract_html_text_length(musician.contract_template_body) < 50:

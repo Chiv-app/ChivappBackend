@@ -79,6 +79,8 @@ def _create_signed_booking(db: Session, *, price: Decimal = Decimal("400.00")) -
     musician = MusicianProfile(
         user_id=musician_user.id,
         stage_name=f"Mariachi MP {suffix}",
+        payout_method="yape_plin",
+        payout_phone="999888777",
         price_per_event=price,
         status=ProfileStatus.published,
     )
@@ -1325,7 +1327,8 @@ def test_wp04_wp06_chargeback_debt_cancelled_payout_no_show_and_fee_details(
     assert res_settlements.status_code == 200
     b3_item = next((x for x in res_settlements.json() if x["booking_id"] == str(b3.id)), None)
     assert b3_item is not None
-    assert b3_item["settlement_state"] == "awaiting_reviews"
+    # Ya venció el plazo de reclamo (24 h): el admin ve el mismo estado que el músico.
+    assert b3_item["settlement_state"] == "payable"
 
     # El admin puede liquidar b3 manualmente aunque el contratista nunca dejó reseña
     res_settle_b3 = client.post(

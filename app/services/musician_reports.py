@@ -28,7 +28,7 @@ from app.schemas.ensemble import (
 )
 from app.services.ensemble_members import get_leader_musician_or_403
 from app.services.platform_payment import musician_portion_of_paid
-from app.services.settlement import musician_released_amount
+from app.services.settlement import musician_released_amount, refund_in_review_amount
 
 BOOKING_STATUS_LABELS = {
     BookingStatus.requested.value: "Solicitada",
@@ -48,6 +48,9 @@ PAYOUT_STATUS_LABELS = {
     BookingMemberPayoutStatus.locked.value: "Confirmado",
     BookingMemberPayoutStatus.paid.value: "Pagado",
 }
+
+
+MONTHS_ES = ("ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic")
 
 
 def _parse_date(value: str | None, *, fallback: date) -> date:
@@ -70,7 +73,7 @@ def _bucket_key(day: date, group_by: str) -> tuple[str, str]:
     # month
     return (
         f"{day.year:04d}-{day.month:02d}",
-        day.strftime("%b %Y"),
+        f"{MONTHS_ES[day.month - 1]} {day.year}",
     )
 
 
@@ -235,6 +238,8 @@ def build_musician_reports(
                 booking, released_gross, complaint_by_booking.get(booking.id)
             )
         )
+        # Lo que se devolverá al cliente no es ingreso por cobrar.
+        retained -= float(refund_in_review_amount(booking, retained))
         revenue_retained += retained
         revenue_released += released
 

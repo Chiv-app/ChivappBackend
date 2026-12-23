@@ -10,6 +10,7 @@ from app.api.profile_helpers import (
     ensure_role_profiles,
     fix_unverified_published_profiles,
 )
+from app.db.identity_migration import IDENTITY_STATEMENTS
 from app.db.session import SessionLocal
 from app.services.email.service import ensure_email_templates
 
@@ -111,6 +112,13 @@ MIGRATION_STATEMENTS = [
     "ALTER TABLE booking ADD COLUMN IF NOT EXISTS pending_price_agreed NUMERIC",
     "ALTER TABLE booking ADD COLUMN IF NOT EXISTS change_requested_by VARCHAR",
     "ALTER TABLE booking ADD COLUMN IF NOT EXISTS change_requested_at TIMESTAMP",
+    "ALTER TABLE booking ADD COLUMN IF NOT EXISTS pending_event_date DATE",
+    "ALTER TABLE booking ADD COLUMN IF NOT EXISTS pending_start_time TIME",
+    "ALTER TABLE booking ADD COLUMN IF NOT EXISTS pending_end_time TIME",
+    "ALTER TABLE booking ADD COLUMN IF NOT EXISTS original_event_date DATE",
+    "ALTER TABLE booking ADD COLUMN IF NOT EXISTS original_start_time TIME",
+    "ALTER TABLE booking ADD COLUMN IF NOT EXISTS original_end_time TIME",
+    "ALTER TABLE booking ADD COLUMN IF NOT EXISTS date_changes JSONB",
     # Allow multiple event reviews / reactions per booking (live show timeline).
     "ALTER TABLE booking_review DROP CONSTRAINT IF EXISTS booking_review_booking_id_key",
     "ALTER TABLE booking ADD COLUMN IF NOT EXISTS share_token VARCHAR",
@@ -621,6 +629,11 @@ MIGRATION_STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS ix_payout_request_booking_booking_id ON payout_request_booking (booking_id)",
+    # Historial de retiros: operación, destino y motivo de rechazo visibles para el músico
+    "ALTER TABLE payout_request ADD COLUMN IF NOT EXISTS payout_reference VARCHAR(100)",
+    "ALTER TABLE payout_request ADD COLUMN IF NOT EXISTS payout_evidence_url VARCHAR(500)",
+    "ALTER TABLE payout_request ADD COLUMN IF NOT EXISTS destination VARCHAR(300)",
+    "ALTER TABLE payout_request ADD COLUMN IF NOT EXISTS rejection_reason TEXT",
     # Pre-llenado completo en booking_link (desde asistente de WhatsApp o autocompletado por audio/texto)
     "ALTER TABLE booking_link ADD COLUMN IF NOT EXISTS end_time TIME",
     "ALTER TABLE booking_link ADD COLUMN IF NOT EXISTS event_type VARCHAR(120)",
@@ -874,9 +887,35 @@ MIGRATION_STATEMENTS += ASSISTANT_ENSEMBLE_DEFAULT_STATEMENTS
 MIGRATION_STATEMENTS += [
     "ALTER TABLE assistant_conversation ADD COLUMN IF NOT EXISTS paused_until TIMESTAMPTZ",
 ]
-MIGRATION_STATEMENTS += [
-    "ALTER TABLE musician_whatsapp_channel ALTER COLUMN ignore_ensemble_members SET DEFAULT true",
+# El asistente responde a todos menos a los bloqueados, y guarda el último error de Meta. Mismo SQL que
+# `alembic/versions/20261223_a9b0c1d2e3f4_*`: los datos se ajustan una sola vez, cuando la columna nueva aún no existe,
+# para no deshacer en cada arranque lo que el músico elija después.
+ASSISTANT_REPLY_ALL_STATEMENTS = [
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'musician_whatsapp_channel' AND column_name = 'last_error_kind'
+        ) THEN
+            UPDATE musician_whatsapp_channel SET ignore_ensemble_members = FALSE, ignore_personal_chats = FALSE;
+            UPDATE assistant_conversation
+            SET status = 'bot_active', escalation_reason = NULL, paused_until = NULL
+            WHERE status = 'ignored_personal';
+        END IF;
+    END $$
+    """,
+    "ALTER TABLE musician_whatsapp_channel ALTER COLUMN ignore_ensemble_members SET DEFAULT FALSE",
+    "ALTER TABLE musician_whatsapp_channel ALTER COLUMN ignore_personal_chats SET DEFAULT FALSE",
+    "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS last_error_kind VARCHAR(16)",
+    "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS last_error_code VARCHAR(32)",
+    "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS last_error_message VARCHAR(300)",
+    "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS last_error_at TIMESTAMPTZ",
+    "ALTER TABLE musician_whatsapp_channel ADD COLUMN IF NOT EXISTS last_error_notified_at TIMESTAMPTZ",
+    "ALTER TABLE assistant_pending_question ADD COLUMN IF NOT EXISTS conversation_ids JSONB NOT NULL DEFAULT '[]'::jsonb",
 ]
+MIGRATION_STATEMENTS += ASSISTANT_REPLY_ALL_STATEMENTS
 
 PERFORMANCE_INDEX_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS ix_notification_user_created ON notification (user_id, created_at DESC)",
@@ -892,6 +931,9 @@ MIGRATION_STATEMENTS += PERFORMANCE_INDEX_STATEMENTS
 
 
 _STARTUP_SEED_ADVISORY_LOCK_KEY = 984512301
+
+
+MIGRATION_STATEMENTS.extend(IDENTITY_STATEMENTS)
 
 
 def run_startup_seeds() -> None:

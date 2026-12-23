@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
 from app.core.timezone import now_peru_naive
@@ -22,6 +23,186 @@ from app.models.booking_complaint import (
 )
 from app.models.payment import Payment, PaymentStatus
 from app.services.platform_payment import musician_portion_of_paid
+
+
+class PayoutConflictError(ValueError):
+    """El dinero ya se está pagando por otra vía (retiro abierto): pagarlo aquí lo duplicaría."""
+
+
+def booking_ids_of_payout_request(db: Session, request) -> list:
+    """Reservas que cubre un retiro. Los retiros antiguos solo las guardaban en las notas."""
+    import re
+    from uuid import UUID
+
+    from app.models.payout_request import PayoutRequestBooking
+
+    linked = [
+        row[0]
+        for row in db.query(PayoutRequestBooking.booking_id)
+        .filter(PayoutRequestBooking.payout_request_id == request.id)
+        .all()
+    ]
+    if linked:
+        return linked
+    found: list = []
+    for raw in re.findall(
+        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", request.notes or ""
+    ):
+        booking_id = UUID(raw)
+        if booking_id not in found:
+            found.append(booking_id)
+    return found
+
+
+def open_payout_request_for_booking(db: Session, booking: Booking | None):
+    """Retiro pendiente que ya incluye esta reserva, si lo hay."""
+    from app.models.payout_request import PayoutRequest
+
+    if booking is None or not booking.musician_id:
+        return None
+    pending = (
+        db.query(PayoutRequest)
+        .filter(
+            PayoutRequest.musician_id == booking.musician_id,
+            PayoutRequest.status == "pending",
+        )
+        .with_for_update()
+        .all()
+    )
+    for request in pending:
+        if booking.id in booking_ids_of_payout_request(db, request):
+            return request
+    return None
+
+
+def detach_booking_from_payout_request(db: Session, booking: Booking) -> None:
+    """Saca del retiro abierto un show cuyo dinero se reparte al resolver una queja.
+
+    Si era el único, el retiro se cierra con su motivo; si no, queda por el resto.
+    """
+    from app.models.payout_request import PayoutRequest, PayoutRequestBooking
+
+    request: PayoutRequest | None = open_payout_request_for_booking(db, booking)
+    if request is None:
+        return
+    remaining = [b for b in booking_ids_of_payout_request(db, request) if b != booking.id]
+    db.query(PayoutRequestBooking).filter(
+        PayoutRequestBooking.payout_request_id == request.id
+    ).delete(synchronize_session=False)
+    amount = Decimal("0.00")
+    for booking_id in remaining:
+        other = db.get(Booking, booking_id)
+        if other is not None:
+            amount += musician_portion_of_paid(
+                other, Decimal(str(retained_total_for_booking(db, booking_id)))
+            )
+    amount = max(
+        amount - outstanding_musician_chargeback_debt(db, booking.musician_id), Decimal("0.00")
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if remaining and amount > 0:
+        for booking_id in remaining:
+            db.add(PayoutRequestBooking(payout_request_id=request.id, booking_id=booking_id))
+        request.amount = amount
+        request.notes = "Reservas: " + ", ".join(str(b) for b in remaining)
+    else:
+        db.add(PayoutRequestBooking(payout_request_id=request.id, booking_id=booking.id))
+        request.status = "closed"
+        request.processed_at = datetime.utcnow()
+        request.rejection_reason = (
+            "El show de este retiro se pagó aparte, al resolver la queja."
+        )
+    db.flush()
+
+
+@dataclass
+class EffectiveStatuses:
+    status_by_id: dict
+    contractor_review_ids: set
+    musician_review_ids: set
+
+
+def effective_booking_statuses(
+    db: Session, bookings: list[Booking], complaint_by_booking: dict
+) -> EffectiveStatuses:
+    """Estado efectivo de cada reserva, sin escribir en la base (BUG-14).
+
+    Un show ya realizado cuenta como cerrado cuando ambas partes dejaron su reseña tras el
+    evento, o cuando su pago ya corresponde: venció el plazo de reclamo de 24 horas o el cliente
+    calificó conforme, sin una queja abierta.
+    """
+    from app.models.booking import BookingReview
+    from app.models.contractor_recommendation import ContractorRecommendation
+    from app.services.booking_lifecycle import is_event_finished, is_musician_payout_due
+
+    booking_by_id = {b.id: b for b in bookings}
+    contractor_ids: set = set()
+    musician_ids: set = set()
+    if booking_by_id:
+        review_rows = (
+            db.query(BookingReview)
+            .filter(
+                BookingReview.booking_id.in_(booking_by_id.keys()),
+                (BookingReview.is_final.is_(True)) | (BookingReview.author_user_id.isnot(None)),
+            )
+            .all()
+        )
+        for rev in review_rows:
+            booking = booking_by_id[rev.booking_id]
+            rev_dt = (
+                rev.created_at.replace(tzinfo=timezone.utc)
+                if rev.created_at and rev.created_at.tzinfo is None
+                else rev.created_at
+            )
+            if rev.is_final:
+                if is_event_finished(booking):
+                    contractor_ids.add(rev.booking_id)
+            elif rev.emoji is None and is_event_finished(booking, now=rev_dt):
+                contractor_ids.add(rev.booking_id)
+        musician_ids = {
+            row[0]
+            for row in db.query(ContractorRecommendation.booking_id)
+            .filter(ContractorRecommendation.booking_id.in_(booking_by_id.keys()))
+            .all()
+        }
+
+    status_by_id: dict = {}
+    for booking in bookings:
+        complaint = complaint_by_booking.get(booking.id)
+        has_open_complaint = bool(
+            complaint and complaint.status != BookingComplaintStatus.settled
+        )
+        has_both_reviews = booking.id in contractor_ids and booking.id in musician_ids
+        if (
+            booking.status
+            in {
+                BookingStatus.in_progress,
+                BookingStatus.payment_retained,
+                BookingStatus.change_pending,
+                BookingStatus.payment_released,
+            }
+            and is_event_finished(booking)
+            and not has_open_complaint
+            and (has_both_reviews or is_musician_payout_due(booking))
+        ):
+            status_by_id[booking.id] = BookingStatus.completed
+        else:
+            status_by_id[booking.id] = booking.status
+    return EffectiveStatuses(status_by_id, contractor_ids, musician_ids)
+
+
+def refund_in_review_amount(booking: Booking, retained: float | Decimal) -> Decimal:
+    """Parte de lo retenido que saldrá como reembolso de una cancelación aún sin resolver."""
+    from app.services.cancellation_policy import REFUND_UNRESOLVED
+
+    if (
+        booking.status != BookingStatus.cancelled
+        or booking.cancellation_refund_status not in REFUND_UNRESOLVED
+    ):
+        return Decimal("0.00")
+    refund = Decimal(str(booking.cancellation_refund_amount or 0))
+    return min(refund, Decimal(str(retained or 0))).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
 
 
 def _round_money(value: Decimal) -> float:
@@ -167,7 +348,7 @@ def settlement_state_for_booking(
 
         # Primero se resuelve el reembolso; luego lo no reembolsado se liquida al músico.
         if booking.cancellation_refund_status in REFUND_UNRESOLVED:
-            return "awaiting_admin"
+            return "refund_review"
         if retained > 0:
             return "payable"
         return "settled" if released > 0 else "none"
@@ -205,6 +386,12 @@ def settlement_state_for_booking(
         return "awaiting_admin"
 
     if retained > 0:
+        if complaint is None:
+            from app.services.booking_lifecycle import is_musician_payout_due
+
+            # Cerrada, pero el cliente aún puede reclamar (24 h) y no ha calificado conforme.
+            if not is_musician_payout_due(booking):
+                return "awaiting_reviews"
         return "payable"
 
     refund = complaint_refund_amount(complaint)
@@ -347,11 +534,14 @@ def release_retained_payments(
     payout_notes: str | None = None,
     musician_amount: Decimal | None = None,
     contractor_refund: Decimal | None = None,
+    payout_request_id=None,
 ) -> list[Payment]:
     """Libera los pagos retenidos.
 
     `musician_amount` es lo que el admin asigna al músico (tope del descuento por contracargo);
     `contractor_refund` es lo ya reembolsado al contratista por queja y sale del pool del músico.
+    `payout_request_id` es el retiro con el que se paga; si la reserva está en otro retiro abierto
+    se rechaza, porque ese retiro volvería a pagar lo mismo.
     """
     now = datetime.utcnow()
     payments = (
@@ -371,6 +561,12 @@ def release_retained_payments(
                 "No se puede liberar el pago mientras exista una mediación activa en la pasarela."
             )
     booking = db.get(Booking, booking_id) if payments else None
+    open_request = open_payout_request_for_booking(db, booking)
+    if open_request is not None and open_request.id != payout_request_id:
+        raise PayoutConflictError(
+            f"Este show ya está en un retiro pendiente de S/ {float(open_request.amount):.2f}. "
+            "Págalo desde «Por pagar» para no transferir dos veces."
+        )
     deducted_total = Decimal("0.00")
     if booking and booking.musician_id and payments:
         gross_releasing = sum(

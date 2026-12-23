@@ -13,6 +13,15 @@ from app.models.booking import Booking, BookingStatus
 from app.models.contractor_profile import ContractorProfile
 from app.models.musician_profile import MusicianProfile
 from app.services.musician_profiles import profile_summary
+from app.services.profile_identity import (
+    IDENTITY_APPROVED,
+    IDENTITY_PENDING,
+    IDENTITY_REJECTED,
+    approve_identity,
+    identity_queue_filters,
+    is_identity_verified,
+    reject_identity,
+)
 from app.models.payment import Payment, PaymentStatus
 from app.models.payout_request import PayoutRequest, PayoutRequestBooking
 from app.models.profile_status import ProfileStatus
@@ -38,6 +47,7 @@ from app.schemas.admin import (
     AdminVerifyPaymentOut,
 )
 from app.services.admin_audit import record_admin_audit
+from app.services.booking_lifecycle import assert_musician_payout_due
 from app.schemas.contract import ContractOut
 from app.schemas.payment import PaymentOut
 from app.schemas.support import AdminSupportTicketOut, SupportTicketRespond
@@ -79,6 +89,7 @@ from app.services.cancellation_policy import (
     record_cancellation,
 )
 from app.services.payment_evidence import payment_evidence_list
+from app.services.support_replies import deliver_support_reply, support_reply_delivery
 from app.services.settlement import (
     chargeback_deducted_for_booking,
     musician_net_payable,
@@ -118,7 +129,7 @@ def _musician_admin_out(profile: MusicianProfile) -> MusicianProfileAdminOut:
         out.user_phone = profile.user.phone
         others = [p for p in profile.user.musician_profiles if p.id != profile.id]
         out.other_profiles = [MusicianProfileSummaryOut(**profile_summary(p)) for p in others]
-        out.identity_already_verified = any(p.status == ProfileStatus.published for p in others)
+        out.identity_already_verified = is_identity_verified(profile)
     return out
 
 
@@ -139,6 +150,7 @@ def _booking_admin_out(booking: Booking) -> AdminBookingOut:
         status=booking.status.value if hasattr(booking.status, "value") else str(booking.status),
         event_type=booking.event_type,
         event_date=booking.event_date,
+        original_event_date=booking.original_event_date,
         start_time=booking.start_time,
         location_address=booking.location_address,
         location_city=booking.location_city,
@@ -217,7 +229,7 @@ def get_admin_stats(
     total_contractors = db.query(User).filter(User.role == UserRole.contractor).count()
     pending_musician_profiles = (
         db.query(MusicianProfile)
-        .filter(MusicianProfile.status == ProfileStatus.pending_review)
+        .filter(*identity_queue_filters())
         .count()
     )
     pending_contractor_profiles = (
@@ -414,7 +426,12 @@ def list_musicians(
 ):
     query = db.query(MusicianProfile).options(joinedload(MusicianProfile.user)).join(User)
     query = query.filter(MusicianProfile.is_ensemble_only == False)
-    if status_filter:
+    # `pending_review` y `rejected` se refieren al documento; el perfil sigue publicado mientras tanto.
+    if status_filter == ProfileStatus.pending_review.value:
+        query = query.filter(*identity_queue_filters())
+    elif status_filter == ProfileStatus.rejected.value:
+        query = query.filter(MusicianProfile.identity_status == IDENTITY_REJECTED)
+    elif status_filter:
         query = query.filter(MusicianProfile.status == status_filter)
     if q and q.strip():
         term = _escape_like_term(q)
@@ -426,7 +443,9 @@ def list_musicians(
             )
         )
     if status_filter == ProfileStatus.pending_review.value:
-        query = query.order_by(MusicianProfile.submitted_at.asc(), MusicianProfile.id.asc())
+        query = query.order_by(
+            MusicianProfile.identity_submitted_at.asc().nulls_first(), MusicianProfile.id.asc()
+        )
     else:
         query = query.order_by(MusicianProfile.updated_at.desc(), MusicianProfile.id.asc())
     profiles = query.offset(skip).limit(limit).all()
@@ -544,23 +563,14 @@ def approve_musician_profile(
     profile = db.query(MusicianProfile).filter(MusicianProfile.id == musician_uuid).first()
     if not profile:
         raise HTTPException(status_code=404, detail="Perfil de músico no encontrado")
-    if profile.status not in {ProfileStatus.pending_review, ProfileStatus.rejected}:
-        raise HTTPException(status_code=400, detail="El perfil no puede aprobarse en este estado")
+    if not profile.id_document_url:
+        raise HTTPException(status_code=400, detail="Este músico todavía no subió su documento de identidad.")
+    if profile.identity_status == IDENTITY_APPROVED:
+        raise HTTPException(status_code=400, detail="La identidad de este músico ya está verificada.")
 
-    from app.services.profile_validation import validate_musician_profile
-
-    validation = validate_musician_profile(db, profile)
-    if not validation.can_submit:
-        raise HTTPException(
-            status_code=400,
-            detail=f"El perfil está incompleto y no puede publicarse. Faltan: {', '.join(validation.missing_fields)}",
-        )
-
-    prev_status = profile.status.value
-    profile.status = ProfileStatus.published
-    profile.published_at = datetime.utcnow()
-    profile.rejection_reason = None
-    profile.user.is_verified = True
+    prev_identity = profile.identity_status
+    # Solo da la etiqueta «Verificado»: publicar el perfil depende del músico.
+    approve_identity(db, profile)
     notify_profile_approved(
         db,
         user=profile.user,
@@ -581,8 +591,8 @@ def approve_musician_profile(
         action="musician_profile.approve",
         target_type="musician_profile",
         target_id=str(profile.id),
-        before_state={"status": prev_status},
-        after_state={"status": profile.status.value},
+        before_state={"identity_status": prev_identity},
+        after_state={"identity_status": profile.identity_status},
     )
     db.commit()
     db.refresh(profile)
@@ -603,28 +613,25 @@ def reject_musician_profile(
     profile = db.query(MusicianProfile).filter(MusicianProfile.id == musician_uuid).first()
     if not profile:
         raise HTTPException(status_code=404, detail="Perfil de músico no encontrado")
-    if profile.status not in {
-        ProfileStatus.pending_review,
-        ProfileStatus.published,
-    }:
-        raise HTTPException(status_code=400, detail="El perfil no puede rechazarse en este estado")
+    if profile.identity_status not in {IDENTITY_PENDING, IDENTITY_APPROVED}:
+        raise HTTPException(status_code=400, detail="No hay un documento por revisar en este perfil.")
 
     clean_reason = (payload.rejection_reason or "").strip()
     if len(clean_reason) < 5:
         raise HTTPException(
             status_code=400,
-            detail="Debes indicar un motivo (mínimo 5 caracteres) para rechazar el perfil.",
+            detail="Debes indicar un motivo (mínimo 5 caracteres) para rechazar el documento.",
         )
 
-    prev_status = profile.status.value
-    profile.status = ProfileStatus.rejected
-    profile.rejection_reason = clean_reason
+    prev_identity = profile.identity_status
+    # El perfil sigue publicado: solo pierde o no recibe la etiqueta «Verificado».
+    reject_identity(db, profile, clean_reason)
     notify_profile_rejected(
         db,
         user=profile.user,
         profile_role="musician",
         profile_id=str(profile.id),
-        reason=profile.rejection_reason,
+        reason=clean_reason,
     )
     from app.services.booking_notifications import mark_admin_notifications_read
 
@@ -640,8 +647,8 @@ def reject_musician_profile(
         action="musician_profile.reject",
         target_type="musician_profile",
         target_id=str(profile.id),
-        before_state={"status": prev_status},
-        after_state={"status": profile.status.value, "rejection_reason": profile.rejection_reason},
+        before_state={"identity_status": prev_identity},
+        after_state={"identity_status": profile.identity_status, "rejection_reason": clean_reason},
     )
     db.commit()
     db.refresh(profile)
@@ -671,6 +678,7 @@ def moderate_musician_profile(
         )
 
     prev_status = profile.status.value
+    prev_identity = profile.identity_status
     if payload.action == "unpublish":
         if profile.status != ProfileStatus.published:
             raise HTTPException(400, "Solo se pueden despublicar perfiles publicados")
@@ -685,8 +693,7 @@ def moderate_musician_profile(
             reason=clean_reason,
         )
     elif payload.action == "request_resubmit":
-        profile.status = ProfileStatus.rejected
-        profile.rejection_reason = clean_reason
+        reject_identity(db, profile, clean_reason)
         notify_profile_needs_resubmit(
             db,
             user=profile.user,
@@ -701,8 +708,12 @@ def moderate_musician_profile(
         action=f"musician_profile.{payload.action}",
         target_type="musician_profile",
         target_id=str(profile.id),
-        before_state={"status": prev_status},
-        after_state={"status": profile.status.value, "reason": clean_reason},
+        before_state={"status": prev_status, "identity_status": prev_identity},
+        after_state={
+            "status": profile.status.value,
+            "identity_status": profile.identity_status,
+            "reason": clean_reason,
+        },
     )
     db.commit()
     db.refresh(profile)
@@ -1831,6 +1842,7 @@ def list_admin_settlements(
     from app.schemas.settlement import AdminSettlementOut, MusicianPayoutInfoOut
     from app.services.platform_payment import musician_portion_of_paid
     from app.services.settlement import (
+        effective_booking_statuses,
         fee_portion_from_gross,
         released_total_for_booking,
         retained_total_for_booking,
@@ -1857,6 +1869,7 @@ def list_admin_settlements(
         else []
     )
     complaint_by_id = {c.booking_id: c for c in complaints}
+    effective = effective_booking_statuses(db, bookings, complaint_by_id).status_by_id
 
     items: list[AdminSettlementOut] = []
     matched_skipped = 0
@@ -1872,7 +1885,7 @@ def list_admin_settlements(
         )
         complaint = complaint_by_id.get(booking.id)
         settlement_state = settlement_state_for_booking(
-            booking, complaint, retained, released
+            booking, complaint, retained, released, effective_status=effective[booking.id]
         )
         if settlement_state in {"none", "in_progress"}:
             continue
@@ -1955,42 +1968,19 @@ def list_admin_settlements(
 def export_admin_settlements(
     _: User = Depends(deps.get_current_admin),
     db: Session = Depends(deps.get_db),
-    state: str | None = Query(default=None),
 ):
+    """Archivo para hacer transferencias: solo lo que está listo para pagar.
+
+    Lo ya pagado y lo retenido (queja, mediación, reembolso o plazo de reclamo) no se exporta.
+    """
     import csv
     import io
     from decimal import Decimal
     from fastapi.responses import Response
     from app.core.timezone import now_peru_naive
-    from app.models.booking_complaint import BookingComplaint
-    from app.services.platform_payment import musician_portion_of_paid
-    from app.services.settlement import (
-        released_total_for_booking,
-        retained_total_for_booking,
-        settlement_state_for_booking,
-    )
-
-    bookings = (
-        db.query(Booking)
-        .options(
-            joinedload(Booking.musician).joinedload(MusicianProfile.user),
-            joinedload(Booking.contractor).joinedload(ContractorProfile.user),
-        )
-        .filter(Booking.status.in_(SETTLEABLE_BOOKING_STATUSES))
-        .order_by(Booking.updated_at.desc())
-        .all()
-    )
-    complaints = (
-        db.query(BookingComplaint)
-        .filter(BookingComplaint.booking_id.in_([b.id for b in bookings]) if bookings else False)
-        .all()
-        if bookings
-        else []
-    )
-    complaint_by_id = {c.booking_id: c for c in complaints}
+    from app.services.musician_payouts import build_payout_queue
 
     output = io.StringIO()
-    output.write("\ufeff")
     writer = csv.writer(output, dialect="excel")
     writer.writerow([
         "ID Reserva",
@@ -1999,6 +1989,7 @@ def export_admin_settlements(
         "Ciudad",
         "Músico / Agrupación",
         "Monto a Desembolsar (S/)",
+        "Descuento por contracargo (S/)",
         "Método de Desembolso",
         "Banco",
         "Número de Cuenta",
@@ -2008,92 +1999,86 @@ def export_admin_settlements(
         "Documento Titular (DNI/RUC)",
         "Email Mercado Pago",
         "Contratante",
-        "Estado Liquidación",
-        "Referencia Operación",
-        "Notas",
+        "Retiro solicitado",
     ])
 
-    for booking in bookings:
-        retained_gross = retained_total_for_booking(db, booking.id)
-        released_gross = released_total_for_booking(db, booking.id)
-        retained = float(
-            musician_portion_of_paid(booking, Decimal(str(retained_gross)))
-        )
-        released = float(
-            musician_released_amount(booking, released_gross, complaint_by_id.get(booking.id))
-        )
-        complaint = complaint_by_id.get(booking.id)
-        settlement_state = settlement_state_for_booking(
-            booking, complaint, retained, released
-        )
-        if settlement_state in {"none", "in_progress"}:
-            continue
-        if state and settlement_state != state:
-            continue
+    def _csv_safe(val):
+        s = "" if val is None else str(val)
+        if s.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
+            return f"'{s}"
+        return s
 
-        musician = booking.musician
-        contractor = booking.contractor
-        musician_name = (
-            musician.stage_name
-            if musician and musician.stage_name
-            else (musician.user.fullname if musician and musician.user else "")
-        )
-        contractor_name = (
-            contractor.user.fullname if contractor and contractor.user else ""
-        )
-        payout_amount = retained if retained > 0 else released
-
-        latest_payment = (
-            db.query(Payment)
-            .filter(Payment.booking_id == booking.id)
-            .order_by(Payment.created_at.desc())
-            .first()
-        )
-
-        payout_method_label = {
+    for row in build_payout_queue(db):
+        musician = row.musician
+        musician_name = musician.stage_name or (musician.user.fullname if musician.user else "")
+        method = {
             "bank_transfer": "Transferencia Bancaria",
             "yape_plin": "Yape / Plin",
             "mercadopago": "Mercado Pago",
-        }.get(musician.payout_method if musician else "", musician.payout_method if musician and musician.payout_method else "No registrado")
-
-        def _csv_safe(val):
-            s = "" if val is None else str(val)
-            if s.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
-                return f"'{s}"
-            return s
-
-        writer.writerow([
-            _csv_safe(booking.id),
-            _csv_safe(booking.event_date),
-            _csv_safe(booking.event_type or ""),
-            _csv_safe(booking.location_city or ""),
-            _csv_safe(musician_name),
-            f"{payout_amount:.2f}",
-            _csv_safe(payout_method_label),
-            _csv_safe(musician.payout_bank_name if musician else ""),
-            _csv_safe(musician.payout_account_number if musician else ""),
-            _csv_safe(musician.payout_cci if musician else ""),
-            _csv_safe(musician.payout_phone if musician else ""),
-            _csv_safe(musician.payout_beneficiary_name if musician else ""),
-            _csv_safe(musician.payout_beneficiary_document if musician else ""),
-            _csv_safe(musician.payout_mp_email if musician else ""),
-            _csv_safe(contractor_name),
-            _csv_safe(settlement_state),
-            _csv_safe(latest_payment.payout_reference if latest_payment and latest_payment.payout_reference else ""),
-            _csv_safe(latest_payment.payout_notes if latest_payment and latest_payment.payout_notes else ""),
-        ])
+        }.get(musician.payout_method or "", musician.payout_method or "No registrado")
+        # La deuda por contracargo se descuenta show por show hasta agotarse, como al registrar el pago.
+        debt_left = row.debt
+        for show in row.shows:
+            booking = show.booking
+            discount = min(debt_left, show.amount)
+            debt_left -= discount
+            contractor_user = booking.contractor.user if booking.contractor else None
+            writer.writerow([
+                _csv_safe(booking.id),
+                _csv_safe(booking.event_date),
+                _csv_safe(booking.event_type or ""),
+                _csv_safe(booking.location_city or ""),
+                _csv_safe(musician_name),
+                f"{show.amount - discount:.2f}",
+                f"{discount:.2f}",
+                _csv_safe(method),
+                _csv_safe(musician.payout_bank_name),
+                _csv_safe(musician.payout_account_number),
+                _csv_safe(musician.payout_cci),
+                _csv_safe(musician.payout_phone),
+                _csv_safe(musician.payout_beneficiary_name),
+                _csv_safe(musician.payout_beneficiary_document),
+                _csv_safe(musician.payout_mp_email),
+                _csv_safe(contractor_user.fullname if contractor_user else ""),
+                "Sí" if row.pending_request else "No",
+            ])
 
     csv_data = output.getvalue().encode("utf-8-sig")
     date_str = now_peru_naive().strftime("%Y%m%d_%H%M")
     headers = {
-        "Content-Disposition": f'attachment; filename="liquidaciones_chivapp_{date_str}.csv"',
+        "Content-Disposition": f'attachment; filename="por_pagar_chivapp_{date_str}.csv"',
         "Content-Type": "text/csv; charset=utf-8",
     }
     return Response(content=csv_data, headers=headers, media_type="text/csv")
 
 
-@router.post("/settlements/{booking_id}/settle")
+def _record_single_payout(
+    db: Session,
+    *,
+    musician: MusicianProfile | None,
+    booking: Booking,
+    amount,
+    reference: str | None,
+    evidence_url: str | None,
+) -> None:
+    """Deja en el historial de retiros lo que se pagó por un solo show (queja o liquidación)."""
+    from app.services.musician_payouts import record_paid_payout
 
+    if musician is None:
+        return
+    db.flush()
+    record_paid_payout(
+        db,
+        musician=musician,
+        booking_ids=[booking.id],
+        amount=amount - chargeback_deducted_for_booking(db, booking.id),
+        reference=reference,
+        evidence_url=evidence_url,
+        notes=None,
+    )
+
+
+@router.post("/settlements/{booking_id}/settle")
 def settle_admin_booking(
     booking_id: str,
     payload: AdminSettleBooking,
@@ -2118,7 +2103,9 @@ def settle_admin_booking(
     from app.services.cancellation_policy import REFUND_UNRESOLVED
     from app.services.platform_payment import musician_portion_of_paid
     from app.services.settlement import (
+        PayoutConflictError,
         booking_has_gateway_mediation,
+        detach_booking_from_payout_request,
         fee_portion_from_gross,
         release_retained_payments,
         released_total_for_booking,
@@ -2157,6 +2144,7 @@ def settle_admin_booking(
         clear_pending_changes(booking)
         booking.status = BookingStatus.completed
         disable_booking_share(booking)
+    assert_musician_payout_due(booking)
     if (
         booking.status == BookingStatus.cancelled
         and booking.cancellation_refund_status in REFUND_UNRESOLVED
@@ -2221,6 +2209,9 @@ def settle_admin_booking(
         )
 
     try:
+        if complaint:
+            # La queja cambia el reparto: ese show sale del retiro abierto y se paga aquí.
+            detach_booking_from_payout_request(db, booking)
         release_retained_payments(
             db,
             booking.id,
@@ -2233,6 +2224,9 @@ def settle_admin_booking(
         if complaint:
             complaint.settled_at = datetime.utcnow()
             complaint.status = BookingComplaintStatus.settled
+    except PayoutConflictError as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         db.rollback()
         raise HTTPException(400, str(exc)) from exc
@@ -2251,6 +2245,14 @@ def settle_admin_booking(
         .options(joinedload(ContractorProfile.user))
         .filter(ContractorProfile.id == booking.contractor_id)
         .first()
+    )
+    _record_single_payout(
+        db,
+        musician=musician,
+        booking=booking,
+        amount=Decimal(str(body.musician_amount)),
+        reference=body.payout_reference,
+        evidence_url=body.payout_evidence_url,
     )
     if musician and musician.user and contractor and contractor.user:
         notify_settlement_completed(
@@ -2348,6 +2350,7 @@ def release_admin_settlement(
     from app.services.cancellation_policy import REFUND_UNRESOLVED
     from app.services.platform_payment import musician_portion_of_paid
     from app.services.settlement import (
+        PayoutConflictError,
         release_retained_payments,
         released_total_for_booking,
         retained_total_for_booking,
@@ -2385,6 +2388,7 @@ def release_admin_settlement(
         clear_pending_changes(booking)
         booking.status = BookingStatus.completed
         disable_booking_share(booking)
+    assert_musician_payout_due(booking)
     if (
         booking.status == BookingStatus.cancelled
         and booking.cancellation_refund_status in REFUND_UNRESOLVED
@@ -2421,6 +2425,9 @@ def release_admin_settlement(
             payout_evidence_url=body.payout_evidence_url,
             payout_notes=body.payout_notes,
         )
+    except PayoutConflictError as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         db.rollback()
         raise HTTPException(400, str(exc)) from exc
@@ -2436,6 +2443,14 @@ def release_admin_settlement(
         .options(joinedload(ContractorProfile.user))
         .filter(ContractorProfile.id == booking.contractor_id)
         .first()
+    )
+    _record_single_payout(
+        db,
+        musician=musician,
+        booking=booking,
+        amount=Decimal(str(musician_amount)),
+        reference=body.payout_reference,
+        evidence_url=body.payout_evidence_url,
     )
     if musician and musician.user and contractor and contractor.user:
         notify_settlement_completed(
@@ -2702,6 +2717,11 @@ def get_admin_activity(
     fetch_window = min(skip + limit, 1000)
     activity: list[AdminActivityItem] = []
 
+    role_labels = {
+        UserRole.musician: "Músico",
+        UserRole.contractor: "Cliente",
+        UserRole.admin: "Administrador",
+    }
     recent_users = db.query(User).order_by(User.created_at.desc()).limit(fetch_window).all()
     for user in recent_users:
         activity.append(
@@ -2709,7 +2729,7 @@ def get_admin_activity(
                 id=str(user.id),
                 type="user_registered",
                 title=f"Nuevo usuario: {user.fullname}",
-                subtitle=f"{user.role.value} · {user.email}",
+                subtitle=f"{role_labels.get(user.role, 'Usuario')} · {user.email}",
                 href="/admin/users",
                 created_at=user.created_at,
             )
@@ -2780,7 +2800,10 @@ def get_admin_activity(
             AdminActivityItem(
                 id=str(payment.id),
                 type="payment_event",
-                title=f"Pago {payment.payment_type or '—'} · S/ {payment.amount}",
+                title=(
+                    f"{'Reembolso' if payment.payment_type == 'refund' else 'Pago'} · "
+                    f"S/ {float(payment.amount or 0):.2f}"
+                ),
                 subtitle=str(payment.status.value if hasattr(payment.status, 'value') else payment.status),
                 href="/admin/payments",
                 created_at=payment.created_at,
@@ -2791,7 +2814,12 @@ def get_admin_activity(
     return activity[skip : skip + limit]
 
 
-def _support_ticket_admin_out(ticket: SupportTicket) -> AdminSupportTicketOut:
+def _support_ticket_admin_out(
+    ticket: SupportTicket,
+    *,
+    email_status: str | None = None,
+    notified_in_app: bool = False,
+) -> AdminSupportTicketOut:
     return AdminSupportTicketOut(
         id=ticket.id,
         user_id=ticket.user_id,
@@ -2805,6 +2833,8 @@ def _support_ticket_admin_out(ticket: SupportTicket) -> AdminSupportTicketOut:
         submitted_ip=ticket.submitted_ip,
         submitted_user_agent=ticket.submitted_user_agent,
         submitted_path=ticket.submitted_path,
+        email_status=email_status,
+        notified_in_app=notified_in_app,
     )
 
 
@@ -2825,7 +2855,8 @@ def list_support_tickets(
     tickets = (
         query.order_by(SupportTicket.created_at.desc()).offset(skip).limit(limit).all()
     )
-    return [_support_ticket_admin_out(ticket) for ticket in tickets]
+    delivery = support_reply_delivery(db, tickets)
+    return [_support_ticket_admin_out(ticket, **delivery.get(ticket.id, {})) for ticket in tickets]
 
 
 @router.get("/support/tickets/{ticket_id}", response_model=AdminSupportTicketOut)
@@ -2837,7 +2868,8 @@ def get_support_ticket(
     ticket = db.get(SupportTicket, parse_uuid(ticket_id, "ticket_id"))
     if not ticket:
         raise HTTPException(404, "Ticket no encontrado")
-    return _support_ticket_admin_out(ticket)
+    delivery = support_reply_delivery(db, [ticket])
+    return _support_ticket_admin_out(ticket, **delivery.get(ticket.id, {}))
 
 
 @router.post("/support/tickets/{ticket_id}/respond", response_model=AdminSupportTicketOut)
@@ -2868,9 +2900,11 @@ def respond_support_ticket(
         target_id=str(ticket.id),
         after_state={"status": new_status.value},
     )
+    # Primero se guarda la respuesta; si el correo falla, no se pierde y el admin lo ve en pantalla.
     db.commit()
     db.refresh(ticket)
-    return _support_ticket_admin_out(ticket)
+    delivery = deliver_support_reply(db, ticket)
+    return _support_ticket_admin_out(ticket, **delivery)
 
 
 def _serialize_admin_payout_request(
@@ -2905,6 +2939,10 @@ def _serialize_admin_payout_request(
         created_at=req.created_at,
         processed_at=req.processed_at,
         musician_payout_info=payout_info,
+        destination=req.destination,
+        payout_reference=req.payout_reference,
+        payout_evidence_url=req.payout_evidence_url,
+        rejection_reason=req.rejection_reason,
     )
 
 
@@ -2916,15 +2954,6 @@ def list_admin_payout_requests(
     _: User = Depends(deps.get_current_admin),
     db: Session = Depends(deps.get_db),
 ):
-    from app.models.booking_complaint import BookingComplaint
-    from app.models.payout_request import PayoutRequest
-    from app.services.settlement import (
-        release_retained_payments,
-        released_total_for_booking,
-        retained_total_for_booking,
-        settlement_state_for_booking,
-    )
-
     query = db.query(PayoutRequest)
     if status and status != "all":
         query = query.filter(PayoutRequest.status == status)
@@ -2944,35 +2973,6 @@ def list_admin_payout_requests(
     return [_serialize_admin_payout_request(r, musician_by_id.get(r.musician_id)) for r in rows]
 
 
-def _email_payout_processed(db: Session, user: User, req) -> None:
-    """Correo al músico cuando se procesa su retiro. Un fallo de envío nunca bloquea el retiro."""
-    try:
-        from app.core.config import settings
-        from app.core.timezone import now_peru_naive
-        from app.services.email.defaults import APP_NAME
-        from app.services.email.service import send_templated_email
-
-        if not user.email or user.email.endswith("@guest.local") or float(req.amount or 0) <= 0:
-            return
-        send_templated_email(
-            db,
-            slug="musician_payout_completed",
-            to=user.email,
-            context={
-                "user_name": user.fullname or "Músico",
-                "amount": f"{float(req.amount):.2f}",
-                "paid_date": now_peru_naive().strftime("%d/%m/%Y"),
-                "booking_id": str(req.id)[:8],
-                "action_url": f"{settings.FRONTEND_URL.rstrip('/')}/musician/earnings",
-                "app_name": APP_NAME,
-            },
-            user_id=user.id,
-            meta={"payout_request_id": str(req.id), "amount": float(req.amount)},
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Error enviando correo de retiro procesado: %s", exc)
-
-
 @router.post("/payout-requests/{request_id}/process")
 def process_admin_payout_request(
     request_id: str,
@@ -2980,16 +2980,19 @@ def process_admin_payout_request(
     current_admin: User = Depends(deps.get_current_admin),
     db: Session = Depends(deps.get_db),
 ):
-    from app.models.booking_complaint import BookingComplaint
-    from app.models.payout_request import PayoutRequest
-    from app.services.settlement import (
-        release_retained_payments,
-        released_total_for_booking,
-        retained_total_for_booking,
-        settlement_state_for_booking,
-    )
+    """Registra el pago de un retiro concreto. Usa el mismo camino que «Por pagar»."""
+    from decimal import Decimal
 
-    req = db.get(PayoutRequest, parse_uuid(request_id, "request_id"), with_for_update=True)
+    from app.services.booking_notifications import mark_admin_notifications_read
+    from app.services.musician_payouts import (
+        build_payout_queue,
+        notify_musician_paid,
+        register_musician_payout,
+    )
+    from app.services.settlement import booking_ids_of_payout_request
+
+    # Sin candado aquí: el orden canónico es reservas -> músico -> retiro (lo toma el servicio).
+    req = db.get(PayoutRequest, parse_uuid(request_id, "request_id"))
     if not req:
         raise HTTPException(404, "Solicitud de retiro no encontrada")
     if req.status != "pending":
@@ -2998,141 +3001,90 @@ def process_admin_payout_request(
     body = payload or AdminPayoutRequestAction()
     admin_note = body.notes.strip() if body.notes and body.notes.strip() else None
 
+    # Solo se pagan las reservas vinculadas a la solicitud (SEC4-03 / BUG4-02 / BUG5-11).
+    linked_booking_ids = booking_ids_of_payout_request(db, req) or list(body.booking_ids or [])
+    if not linked_booking_ids:
+        raise HTTPException(
+            409,
+            "Esta solicitud heredada no tiene reservas vinculadas. Indica explícitamente los booking_ids o recházala.",
+        )
+    if body.booking_ids and not booking_ids_of_payout_request(db, req):
+        for b_id in dict.fromkeys(linked_booking_ids):
+            db.add(PayoutRequestBooking(payout_request_id=req.id, booking_id=b_id))
+        db.flush()
+
+    queue = build_payout_queue(db, musician_id=req.musician_id)
+    payable = {s.booking.id: s.amount for s in queue[0].shows} if queue else {}
+    for b_id in linked_booking_ids:
+        if b_id not in payable:
+            db.rollback()
+            raise HTTPException(
+                409,
+                f"La reserva vinculada {str(b_id)[:8]} ya no es elegible para retiro o ya fue liberada. "
+                "No transfieras: recházala con un motivo para que el músico pida una nueva.",
+            )
+    target_total = sum((payable[b_id] for b_id in set(linked_booking_ids)), Decimal("0.00"))
+    net_total = max(target_total - queue[0].debt, Decimal("0.00"))
+    requested = Decimal(str(req.amount))
+    if (
+        abs(target_total - requested) > Decimal("0.05")
+        and abs(net_total - requested) > Decimal("0.05")
+    ):
+        db.rollback()
+        raise HTTPException(
+            409,
+            f"El monto elegible de las reservas vinculadas (S/ {net_total:.2f}) ya no coincide con el monto solicitado (S/ {requested:.2f}). Rechaza esta solicitud para que el músico genere una nueva.",
+        )
+
+    audit_suffix = f"Procesado por {current_admin.email}"
+    if admin_note:
+        audit_suffix = f"{audit_suffix}: {admin_note}"
+    try:
+        result = register_musician_payout(
+            db,
+            musician_id=req.musician_id,
+            booking_ids=linked_booking_ids,
+            expected_amount=net_total,
+            reference=f"payout_request:{req.id}",
+            notes=audit_suffix,
+            require_account=False,
+        )
+    except HTTPException:
+        db.rollback()
+        raise
+    if result.request is None or result.request.id != req.id:
+        # Otro admin la rechazó o pagó mientras tanto.
+        db.rollback()
+        raise HTTPException(409, "Esta solicitud ya no está pendiente. Actualiza la lista.")
+
     musician = (
         db.query(MusicianProfile)
         .options(joinedload(MusicianProfile.user))
         .filter(MusicianProfile.id == req.musician_id)
         .first()
     )
-
-    # Liberar únicamente las reservas vinculadas a la solicitud de retiro (SEC4-03 / BUG4-02 / BUG5-11)
-    import re
-    from decimal import Decimal
-    from uuid import UUID as _UUID
-
-    from app.services.platform_payment import musician_portion_of_paid
-
-    explicit_links = (
-        db.query(PayoutRequestBooking.booking_id)
-        .filter(PayoutRequestBooking.payout_request_id == req.id)
-        .all()
-    )
-    if explicit_links:
-        linked_booking_ids = [_UUID(str(row[0])) for row in explicit_links]
-    elif body.booking_ids:
-        linked_booking_ids = [_UUID(str(b_id)) for b_id in body.booking_ids]
-    else:
-        linked_raw_uuids = re.findall(
-            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
-            req.notes or "",
-        )
-        linked_booking_ids = [_UUID(u) for u in linked_raw_uuids]
-
-    if not linked_booking_ids:
-        raise HTTPException(
-            409,
-            "Esta solicitud heredada no tiene reservas vinculadas. Indica explícitamente los booking_ids o recházala.",
-        )
-
-    eligible_booking_ids: dict[_UUID, Decimal] = {}
-    if musician and musician.user:
-        from app.api.v1.endpoints.payments import compute_musician_earnings
-
-        earnings = compute_musician_earnings(
-            current_user=musician.user,
-            db=db,
-            require_verified=False,
-            commit_expirations=False,
-        )
-        for d in earnings.debts:
-            if d.debt_state == "payable":
-                eligible_booking_ids[d.booking_id] = Decimal(str(d.retained_total)).quantize(Decimal("0.01"))
-
-    musician_bookings = (
-        db.query(Booking)
-        .filter(
-            Booking.musician_id == req.musician_id,
-            Booking.status.in_([BookingStatus.completed, BookingStatus.cancelled]),
-        )
-        .all()
-    )
-    for b in musician_bookings:
-        if b.id in eligible_booking_ids:
-            continue
-        complaint = (
-            db.query(BookingComplaint)
-            .filter(BookingComplaint.booking_id == b.id)
-            .first()
-        )
-        ret = retained_total_for_booking(db, b.id)
-        rel = released_total_for_booking(db, b.id)
-        if ret > 0 and settlement_state_for_booking(b, complaint, ret, rel) == "payable":
-            net_ret = musician_portion_of_paid(b, Decimal(str(ret))).quantize(Decimal("0.01"))
-            eligible_booking_ids[b.id] = net_ret
-
-    target_booking_ids: list[_UUID] = []
-    for b_id in linked_booking_ids:
-        if b_id not in eligible_booking_ids:
-            raise HTTPException(
-                409,
-                f"La reserva vinculada {str(b_id)[:8]} ya no es elegible para retiro o ya fue liberada.",
-            )
-        if b_id not in target_booking_ids:
-            target_booking_ids.append(b_id)
-    target_total = sum((eligible_booking_ids[b_id] for b_id in target_booking_ids), Decimal("0.00"))
-    cb_debt_dec = Decimal("0.00")
-    if musician and musician.user:
-        cb_debt_dec = Decimal(str(earnings.total_chargeback_debt or 0)).quantize(Decimal("0.01"))
-    net_target_total = max(target_total - cb_debt_dec, Decimal("0.00")).quantize(Decimal("0.01"))
-    req_amount_dec = Decimal(str(req.amount))
-    if abs(target_total - req_amount_dec) > Decimal("0.05") and abs(net_target_total - req_amount_dec) > Decimal("0.05"):
-        raise HTTPException(
-            409,
-            f"El monto elegible de las reservas vinculadas (S/ {net_target_total:.2f}) ya no coincide con el monto solicitado (S/ {req_amount_dec:.2f}). Rechaza esta solicitud para que el músico genere una nueva.",
-        )
-
-    for b_id in sorted(target_booking_ids, key=str):
-        b_row = db.get(Booking, b_id, with_for_update=True)
-        if b_row and b_row.status not in {BookingStatus.completed, BookingStatus.cancelled}:
-            b_row.status = BookingStatus.completed
-        try:
-            release_retained_payments(
+    if not result.already_registered:
+        if musician and musician.user:
+            notify_musician_paid(
                 db,
-                b_id,
-                payout_reference=f"payout_request:{req.id}",
-                payout_notes=admin_note,
+                user=musician.user,
+                amount=result.amount,
+                shows=len(result.booking_ids),
+                reference=admin_note or str(req.id)[:8],
+                request=req,
             )
-        except ValueError as exc:
-            db.rollback()
-            raise HTTPException(400, str(exc)) from exc
-
-    req.status = "processed"
-    req.processed_at = datetime.utcnow()
-    audit_suffix = f"Procesado por {current_admin.email}"
-    if admin_note:
-        audit_suffix = f"{audit_suffix}: {admin_note}"
-    req.notes = f"{req.notes} | {audit_suffix}" if req.notes else audit_suffix
-
-    if musician and musician.user:
-        notify_user(
-            db,
-            user=musician.user,
-            type="payout_processed",
-            title="Solicitud de retiro procesada",
-            message=f"Tu solicitud de retiro por S/ {float(req.amount):.2f} ha sido procesada.",
-            meta={"payout_request_id": str(req.id), "status": "processed"},
+        mark_admin_notifications_read(
+            db, types=("payout_requested",), meta_key="musician_id", meta_value=req.musician_id
         )
-        _email_payout_processed(db, musician.user, req)
-
-    record_admin_audit(
-        db,
-        admin_user=current_admin,
-        action="payout_request.process",
-        target_type="payout_request",
-        target_id=str(req.id),
-        before_state={"status": "pending"},
-        after_state={"status": "processed", "amount": float(req.amount or 0)},
-    )
+        record_admin_audit(
+            db,
+            admin_user=current_admin,
+            action="payout_request.process",
+            target_type="payout_request",
+            target_id=str(req.id),
+            before_state={"status": "pending"},
+            after_state={"status": "processed", "amount": float(req.amount or 0)},
+        )
     db.commit()
     db.refresh(req)
     return _serialize_admin_payout_request(req, musician)
@@ -3145,15 +3097,6 @@ def reject_admin_payout_request(
     current_admin: User = Depends(deps.get_current_admin),
     db: Session = Depends(deps.get_db),
 ):
-    from app.models.booking_complaint import BookingComplaint
-    from app.models.payout_request import PayoutRequest
-    from app.services.settlement import (
-        release_retained_payments,
-        released_total_for_booking,
-        retained_total_for_booking,
-        settlement_state_for_booking,
-    )
-
     req = db.get(PayoutRequest, parse_uuid(request_id, "request_id"), with_for_update=True)
     if not req:
         raise HTTPException(404, "Solicitud de retiro no encontrada")
@@ -3161,14 +3104,10 @@ def reject_admin_payout_request(
         raise HTTPException(400, f"La solicitud ya fue procesada ({req.status})")
 
     body = payload or AdminPayoutRequestAction()
+    reason = (body.notes or "").strip() or "Revisa tus datos de cobro y vuelve a pedirlo."
     req.status = "rejected"
     req.processed_at = datetime.utcnow()
-    if body.notes and body.notes.strip():
-        req.notes = (
-            f"{req.notes} | Motivo rechazo: {body.notes.strip()}"
-            if req.notes
-            else f"Motivo rechazo: {body.notes.strip()}"
-        )
+    req.rejection_reason = reason
 
     musician = (
         db.query(MusicianProfile)
@@ -3181,14 +3120,16 @@ def reject_admin_payout_request(
             db,
             user=musician.user,
             type="payout_rejected",
-            title="Solicitud de retiro observada",
-            message=(
-                f"Tu solicitud de retiro por S/ {float(req.amount):.2f} fue observada. "
-                f"{body.notes.strip() if body.notes and body.notes.strip() else 'Revisa tus datos de desembolso.'}"
-            ),
+            title="No pudimos pagar tu retiro",
+            message=f"Retiro de S/ {float(req.amount):.2f}. Motivo: {reason}",
             meta={"payout_request_id": str(req.id), "status": "rejected"},
         )
 
+    from app.services.booking_notifications import mark_admin_notifications_read
+
+    mark_admin_notifications_read(
+        db, types=("payout_requested",), meta_key="musician_id", meta_value=req.musician_id
+    )
     record_admin_audit(
         db,
         admin_user=current_admin,
@@ -3196,7 +3137,7 @@ def reject_admin_payout_request(
         target_type="payout_request",
         target_id=str(req.id),
         before_state={"status": "pending"},
-        after_state={"status": "rejected", "notes": body.notes},
+        after_state={"status": "rejected", "reason": reason},
     )
     db.commit()
     db.refresh(req)

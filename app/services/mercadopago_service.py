@@ -820,6 +820,10 @@ def process_approved_mercadopago_payment(db: Session, payment_data: dict[str, An
                     BookingStatus.in_progress,
                     BookingStatus.change_pending,
                 ):
+                    if booking.pending_event_date is not None:
+                        from app.services.booking_lifecycle import clear_pending_changes
+
+                        clear_pending_changes(booking, outcome="cancelled")
                     booking.status = BookingStatus.cancelled
                     booking.cancelled_at = booking.cancelled_at or datetime.utcnow()
                     booking.cancelled_by = "system"

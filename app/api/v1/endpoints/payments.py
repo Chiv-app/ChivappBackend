@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -24,6 +25,7 @@ from app.models.payment import Payment, PaymentStatus
 from app.models.booking import Booking, BookingStatus
 from app.models.musician_profile import MusicianProfile
 from app.models.contract import Contract
+from app.models.payout_request import PayoutRequest, PayoutRequestBooking
 from app.schemas.payment import (
     ContractorExpensesItem,
     ContractorExpensesSummary,
@@ -37,6 +39,7 @@ from app.schemas.payment import (
     MusicianEarningsItem,
     MusicianEarningsSummary,
     PaymentOut,
+    PayoutRequestOut,
 )
 from app.services.booking_notifications import notify_admins, notify_payment_released
 from app.services.contractor_operations import build_contractor_operations
@@ -46,6 +49,7 @@ from app.services.payment_evidence import (
     normalize_evidence_urls,
 )
 from app.services import mercadopago_service
+from app.services.musician_payouts import payout_destination
 from app.services.musician_profiles import resolve_active_profile
 from app.services.settlement import musician_released_amount
 from app.services.uploads import assert_private_upload_owned
@@ -124,6 +128,61 @@ def get_musician_earnings(
     return compute_musician_earnings(db=db, current_user=current_user, require_verified=True)
 
 
+def _public_payout_reference(reference: str | None) -> str | None:
+    """El número de operación; los identificadores internos no le sirven al músico."""
+    if not reference or reference.startswith("payout_request:"):
+        return None
+    return reference
+
+
+def _legacy_rejection_reason(notes: str | None) -> str | None:
+    """Antes el motivo se guardaba dentro de las notas internas."""
+    marker = "Motivo rechazo:"
+    if not notes or marker not in notes:
+        return None
+    return notes.split(marker, 1)[1].strip() or None
+
+
+def _payout_request_out(req: PayoutRequest, bookings_count: int) -> PayoutRequestOut:
+    reason = req.rejection_reason
+    if req.status == "rejected" and not reason:
+        reason = _legacy_rejection_reason(req.notes)
+    return PayoutRequestOut(
+        id=req.id,
+        musician_id=req.musician_id,
+        amount=float(req.amount or 0),
+        status=req.status,
+        created_at=req.created_at,
+        processed_at=req.processed_at,
+        destination=req.destination,
+        payout_reference=_public_payout_reference(req.payout_reference),
+        rejection_reason=reason,
+        bookings_count=bookings_count,
+    )
+
+
+def _payout_history(db: Session, musician_id) -> list[PayoutRequestOut]:
+    """Retiros pedidos y pagos recibidos, del más nuevo al más antiguo."""
+    rows = (
+        db.query(PayoutRequest)
+        .filter(PayoutRequest.musician_id == musician_id)
+        .order_by(PayoutRequest.created_at.desc(), PayoutRequest.id.asc())
+        .limit(100)
+        .all()
+    )
+    counts = (
+        dict(
+            db.query(PayoutRequestBooking.payout_request_id, func.count())
+            .filter(PayoutRequestBooking.payout_request_id.in_([r.id for r in rows]))
+            .group_by(PayoutRequestBooking.payout_request_id)
+            .all()
+        )
+        if rows
+        else {}
+    )
+    return [_payout_request_out(r, int(counts.get(r.id, 0))) for r in rows]
+
+
 def compute_musician_earnings(
     db: Session,
     current_user: User,
@@ -136,9 +195,13 @@ def compute_musician_earnings(
     if require_verified and not current_user.is_verified:
         raise HTTPException(403, "Tu perfil de músico debe estar verificado para esta acción")
 
-    from app.models.booking_complaint import BookingComplaint, BookingComplaintStatus
+    from app.models.booking_complaint import BookingComplaint
     from app.services.platform_payment import musician_portion_of_paid
-    from app.services.settlement import settlement_state_for_booking
+    from app.services.settlement import (
+        effective_booking_statuses,
+        refund_in_review_amount,
+        settlement_state_for_booking,
+    )
 
     musician = get_musician_profile_or_400(db, current_user, require_verified=False)
     bookings = (
@@ -148,56 +211,14 @@ def compute_musician_earnings(
         .all()
     )
 
-    from app.models.booking import BookingReview
-    from app.models.contractor_recommendation import ContractorRecommendation
     from app.services.booking_lifecycle import (
         REVIEW_GRACE_HOURS,
         booking_event_end_datetime,
         expire_stale_quote_bookings,
-        is_event_finished,
-        is_review_grace_period_expired,
     )
 
     expire_stale_quote_bookings(db, bookings, commit=commit_expirations)
     booking_by_id = {booking.id: booking for booking in bookings}
-
-    review_rows = (
-        db.query(BookingReview)
-        .filter(
-            BookingReview.booking_id.in_(booking_by_id.keys()),
-            (BookingReview.is_final.is_(True))
-            | (BookingReview.author_user_id.isnot(None)),
-        )
-        .all()
-        if booking_by_id
-        else []
-    )
-    contractor_review_booking_ids: set = set()
-    for rev in review_rows:
-        b_obj = booking_by_id.get(rev.booking_id)
-        if not b_obj:
-            continue
-        rev_dt = (
-            rev.created_at.replace(tzinfo=timezone.utc)
-            if rev.created_at and rev.created_at.tzinfo is None
-            else rev.created_at
-        )
-        if rev.is_final:
-            if is_event_finished(b_obj):
-                contractor_review_booking_ids.add(rev.booking_id)
-        elif rev.emoji is None and is_event_finished(b_obj, now=rev_dt):
-            contractor_review_booking_ids.add(rev.booking_id)
-
-    musician_review_booking_ids = (
-        {
-            row[0]
-            for row in db.query(ContractorRecommendation.booking_id)
-            .filter(ContractorRecommendation.booking_id.in_(booking_by_id.keys()))
-            .all()
-        }
-        if booking_by_id
-        else set()
-    )
 
     complaints = (
         db.query(BookingComplaint)
@@ -212,34 +233,17 @@ def compute_musician_earnings(
     )
     complaint_by_booking = {c.booking_id: c for c in complaints}
 
-    # Determinar el estado efectivo sin mutar la base de datos en un GET (BUG-14).
-    # Una reserva se considera cerrada cuando ambas partes dejaron su reseña tras el evento,
-    # o cuando han transcurrido 24 horas desde el fin del evento sin queja abierta.
-    effective_status_by_id: dict = {}
-    for booking in bookings:
-        complaint = complaint_by_booking.get(booking.id)
-        has_open_complaint = bool(
-            complaint and complaint.status != BookingComplaintStatus.settled
-        )
-        has_both_reviews = (
-            booking.id in contractor_review_booking_ids
-            and booking.id in musician_review_booking_ids
-        )
-        if (
-            booking.status
-            in {
-                BookingStatus.in_progress,
-                BookingStatus.payment_retained,
-                BookingStatus.change_pending,
-                BookingStatus.payment_released,
-            }
-            and is_event_finished(booking)
-            and not has_open_complaint
-            and (has_both_reviews or is_review_grace_period_expired(booking))
-        ):
-            effective_status_by_id[booking.id] = BookingStatus.completed
-        else:
-            effective_status_by_id[booking.id] = booking.status
+    # Estado efectivo sin mutar la base en un GET (BUG-14): el mismo que usa «Por pagar» del admin.
+    effective = effective_booking_statuses(db, bookings, complaint_by_booking)
+    effective_status_by_id = effective.status_by_id
+    contractor_review_booking_ids = effective.contractor_review_ids
+    musician_review_booking_ids = effective.musician_review_ids
+
+    # Cancelaciones con reembolso sin resolver: esa parte volverá al cliente, no es ingreso (D8).
+    refund_left_by_booking = {
+        b.id: refund_in_review_amount(b, b.cancellation_refund_amount or 0) for b in bookings
+    }
+    total_refund_in_review = Decimal("0.00")
 
     total_quoted = Decimal("0.00")
     bookings_active = 0
@@ -313,6 +317,7 @@ def compute_musician_earnings(
             else musician_portion_of_paid(booking, Decimal(str(payment.amount or 0)))
         )
         amount = float(amount_dec)
+        refund_in_review = Decimal("0.00")
         meta_dict = payment.gateway_metadata if isinstance(payment.gateway_metadata, dict) else {}
         if not is_refund_row and meta_dict.get("chargeback_after_release"):
             rem_cb = Decimal(str(meta_dict.get("musician_chargeback_remaining") or 0))
@@ -323,7 +328,13 @@ def compute_musician_earnings(
             if payment.status == PaymentStatus.released:
                 total_released += amount_dec
             elif payment.status == PaymentStatus.retained:
-                total_retained += amount_dec
+                refund_in_review = min(
+                    refund_left_by_booking.get(booking.id, Decimal("0.00")), amount_dec
+                )
+                if refund_in_review > 0:
+                    refund_left_by_booking[booking.id] -= refund_in_review
+                    total_refund_in_review += refund_in_review
+                total_retained += amount_dec - refund_in_review
                 is_fully_culminated = eff_status in {
                     BookingStatus.completed,
                     BookingStatus.cancelled,
@@ -353,6 +364,7 @@ def compute_musician_earnings(
                 retained_at=payment.retained_at,
                 released_at=payment.released_at,
                 created_at=payment.created_at,
+                refund_in_review=float(refund_in_review),
             )
         )
 
@@ -400,6 +412,7 @@ def compute_musician_earnings(
         has_contractor_rev = booking.id in contractor_review_booking_ids
         has_musician_rev = booking.id in musician_review_booking_ids
 
+        refund_in_review = refund_in_review_amount(booking, retained_dec)
         if state == "payable":
             total_app_debt += retained_dec
         elif state in {"disputed", "awaiting_admin"}:
@@ -424,8 +437,10 @@ def compute_musician_earnings(
                 price_agreed=(
                     float(booking.price_agreed) if booking.price_agreed is not None else None
                 ),
-                retained_total=retained,
+                # Lo que se devolverá al cliente va aparte, en `refund_in_review`.
+                retained_total=float(retained_dec - refund_in_review),
                 released_total=released,
+                refund_in_review=float(refund_in_review),
                 currency="PEN",
                 booking_status=eff_status.value,
                 debt_state=state,
@@ -453,7 +468,7 @@ def compute_musician_earnings(
                     else None
                 ),
                 payout_reference=(
-                    latest_released_payment.payout_reference
+                    _public_payout_reference(latest_released_payment.payout_reference)
                     if latest_released_payment
                     else None
                 ),
@@ -462,22 +477,10 @@ def compute_musician_earnings(
 
     net_app_debt = max(total_app_debt - total_chargeback_debt, Decimal("0.00"))
 
-    pending_payout_out: PayoutRequestOut | None = None
-    try:
-        pending_req = (
-            db.query(PayoutRequest)
-            .filter(
-                PayoutRequest.musician_id == musician.id,
-                PayoutRequest.status == "pending",
-            )
-            .order_by(PayoutRequest.created_at.desc())
-            .first()
-        )
-        if pending_req and net_app_debt > 0:
-            pending_payout_out = PayoutRequestOut.model_validate(pending_req)
-    except Exception as exc:
-        logger.warning("No se pudo consultar payout_request: %s", exc)
-        db.rollback()
+    payout_history = _payout_history(db, musician.id)
+    pending_payout_out = next((p for p in payout_history if p.status == "pending"), None)
+    if net_app_debt <= 0:
+        pending_payout_out = None
 
     return MusicianEarningsSummary(
         currency="PEN",
@@ -495,6 +498,9 @@ def compute_musician_earnings(
         items=items,
         debts=debts,
         pending_payout_request=pending_payout_out,
+        total_refund_in_review=float(total_refund_in_review),
+        payout_destination=payout_destination(musician),
+        payout_history=payout_history,
     )
 
 
@@ -578,16 +584,26 @@ def release_payment(
     Exige reserva con evento finalizado, sin queja abierta ni mediación activa, y delega en
     `release_retained_payments` para mantener un único camino de liberación.
     """
-    from app.models.booking_complaint import BookingComplaint, BookingComplaintStatus, BookingComplaintStatus
-    from app.services.booking_lifecycle import is_event_finished
-    from app.services.settlement import booking_has_gateway_mediation, release_retained_payments
+    from app.models.booking_complaint import BookingComplaint, BookingComplaintStatus
+    from app.services.booking_lifecycle import assert_musician_payout_due, is_event_finished
+    from app.services.settlement import (
+        PayoutConflictError,
+        booking_has_gateway_mediation,
+        chargeback_deducted_for_booking,
+        release_retained_payments,
+        retained_total_for_booking,
+    )
+    from app.services.musician_payouts import record_paid_payout
+    from app.services.platform_payment import musician_portion_of_paid
 
-    payment = db.get(Payment, parse_uuid(payment_id, "payment_id"), with_for_update=True)
+    payment = db.get(Payment, parse_uuid(payment_id, "payment_id"))
     if not payment:
         raise HTTPException(404, "Pago no encontrado")
+    # Primero la reserva y luego el pago: el mismo orden que el resto de pagos a músicos.
     booking = db.get(Booking, payment.booking_id, with_for_update=True)
     if not booking:
         raise HTTPException(404, "Reserva no encontrada")
+    db.refresh(payment, with_for_update=True)
 
     if payment.status != PaymentStatus.retained:
         raise HTTPException(400, "El pago debe estar retenido antes de liberarse")
@@ -611,9 +627,17 @@ def release_payment(
             400,
             "Esta reserva tiene un reclamo activo. Liquídala a través del flujo de liquidación.",
         )
+    if complaint is None:
+        assert_musician_payout_due(booking)
 
+    musician_portion = musician_portion_of_paid(
+        booking, Decimal(str(retained_total_for_booking(db, booking.id)))
+    )
     try:
         release_retained_payments(db, booking.id)
+    except PayoutConflictError as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         db.rollback()
         raise HTTPException(400, str(exc)) from exc
@@ -627,6 +651,16 @@ def release_payment(
         .first()
     )
     if musician:
+        db.flush()
+        record_paid_payout(
+            db,
+            musician=musician,
+            booking_ids=[booking.id],
+            amount=musician_portion - chargeback_deducted_for_booking(db, booking.id),
+            reference=None,
+            evidence_url=None,
+            notes=None,
+        )
         musician_user = db.query(User).filter(User.id == musician.user_id).first()
         if musician_user:
             notify_payment_released(db, musician_user, str(booking.id))
@@ -754,7 +788,7 @@ def create_mercadopago_preference(
     if expire_stale_quote_bookings(db, [booking]):
         raise HTTPException(
             400,
-            detail="Esta cotización venció tras superar las 48 horas en etapa de cotización y acuerdo y la reserva fue cancelada automáticamente.",
+            detail="Esta cotización venció porque pasó su plazo o la fecha del evento. La reserva se canceló automáticamente.",
         )
     if booking.musician_id:
         db.query(MusicianProfile).filter(
@@ -939,7 +973,7 @@ def process_mercadopago_direct_payment(
     if expire_stale_quote_bookings(db, [booking]):
         raise HTTPException(
             400,
-            detail="Esta cotización venció tras superar las 48 horas en etapa de cotización y acuerdo y la reserva fue cancelada automáticamente.",
+            detail="Esta cotización venció porque pasó su plazo o la fecha del evento. La reserva se canceló automáticamente.",
         )
     if booking.musician_id:
         db.query(MusicianProfile).filter(
@@ -1276,6 +1310,23 @@ def check_mercadopago_payment_status(
 
     effective_payment_id = payment_id or collection_id
     recent_payment: Payment | None = None
+    # Un cobro que aún espera a Mercado Pago manda sobre un intento anterior ya rechazado.
+    charge_in_flight = not effective_payment_id and any(
+        _is_live_in_flight_direct(row)
+        for row in db.query(Payment).filter(
+            Payment.booking_id == booking.id,
+            Payment.status == PaymentStatus.initiated,
+            Payment.gateway_payment_id.is_(None),
+        )
+    )
+    if charge_in_flight:
+        return MercadoPagoPaymentCheckResponse(
+            status="pending",
+            payment_id=None,
+            booking_status=booking.status.value,
+            is_approved=False,
+            message="Seguimos esperando la respuesta de Mercado Pago.",
+        )
     if not effective_payment_id:
         # Fallback: buscar el pago más reciente asociado a esta reserva que posea gateway_payment_id
         recent_payment = (
@@ -1362,10 +1413,6 @@ def check_mercadopago_payment_status(
     )
 
 
-from app.models.payout_request import PayoutRequest, PayoutRequestBooking
-from app.schemas.payment import PayoutRequestOut
-
-
 @router.post("/musician/request-payout", response_model=PayoutRequestOut)
 def request_payout(
     current_user: User = Depends(deps.get_current_user),
@@ -1398,9 +1445,16 @@ def request_payout(
     musician = (
         db.query(MusicianProfile)
         .filter(MusicianProfile.id == musician.id)
+        .populate_existing()
         .with_for_update()
         .first()
     )
+    destination = payout_destination(musician)
+    if destination is None:
+        raise HTTPException(
+            400,
+            "Agrega tu cuenta de cobro (Yape, Plin o banco) en tu perfil antes de pedir un retiro.",
+        )
 
     summary = compute_musician_earnings(
         db=db,
@@ -1436,11 +1490,11 @@ def request_payout(
         if awaiting_reviews:
             raise HTTPException(
                 400,
-                "Aún no tienes reservas listas para cobrar. El cobro se habilita al instante cuando ambas partes dejan su reseña tras el evento, o automáticamente 24 horas después de finalizado el show (sin queja abierta).",
+                "Aún no tienes reservas listas para cobrar. El cobro se habilita al instante cuando el cliente califica conforme tras el evento, o 24 horas después de finalizado el show (sin reclamo abierto).",
             )
         raise HTTPException(
             400,
-            "No tienes saldo disponible para retirar. Solo se pueden cobrar reservas culminadas (con ambas reseñas o tras 24h de finalizado el show sin queja abierta) o reservas canceladas con retención a tu favor.",
+            "No tienes saldo disponible para retirar. Solo se pueden cobrar reservas culminadas (con el cliente conforme o tras 24 h de finalizado el show sin reclamo abierto) o reservas canceladas con retención a tu favor.",
         )
 
     # Persistir el paso a 'completed' de las reservas elegibles (con ambas reseñas o >24h post-evento) (SEC2-05)
@@ -1471,7 +1525,7 @@ def request_payout(
             disable_booking_share(b_row)
 
     booking_ids_str = ", ".join(str(d.booking_id) for d in eligible_debts)
-    notes_text = f"Reservas culminadas con ambas reseñas: {booking_ids_str}"
+    notes_text = f"Reservas: {booking_ids_str}"
 
     existing_request = (
         db.query(PayoutRequest)
@@ -1486,6 +1540,7 @@ def request_payout(
     if existing_request:
         existing_request.amount = amount
         existing_request.notes = notes_text
+        existing_request.destination = destination
         payout_request = existing_request
         db.flush()
         db.query(PayoutRequestBooking).filter(
@@ -1497,6 +1552,7 @@ def request_payout(
             amount=amount,
             status="pending",
             notes=notes_text,
+            destination=destination,
         )
         db.add(payout_request)
         db.flush()
@@ -1525,5 +1581,5 @@ def request_payout(
 
     db.commit()
     db.refresh(payout_request)
-    return payout_request
+    return _payout_request_out(payout_request, len(eligible_ids))
 

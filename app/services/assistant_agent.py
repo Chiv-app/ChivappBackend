@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import re
 import time as _time
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -34,6 +35,11 @@ from app.core.config import settings
 from app.models.booking_link import BookingLink
 from app.services import assistant_guard
 from app.services.assistant_knowledge import search_knowledge
+from app.services.assistant_reservation import (
+    clear_location_results,
+    end_time_for,
+    reconcile_changes,
+)
 from app.services.assistant_training import (
     escalation_reason,
     get_escalation_rules,
@@ -51,6 +57,8 @@ _MAX_CALL_SECONDS = 25.0
 _MIN_CALL_SECONDS = 3.0
 HISTORY_MESSAGES = 12
 INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+# Aviso único al cliente cuando el chat pasa al músico (después de esto el asistente calla en WhatsApp).
+HANDOFF_REPLY = "Ya le avisé al músico: te responderá por aquí en cuanto pueda."
 _REQUIRED_FIELDS = ("event_date", "start_time", "event_type", "location_address")
 
 TOOL_DECLARATIONS: list[dict[str, Any]] = [
@@ -258,6 +266,8 @@ def tool_update_reservation(turn: AgentTurn, args: dict[str, Any]) -> dict[str, 
 
     problems: list[str] = []
     state = turn.state
+    before = dict(state)
+    provided: dict[str, Any] = {}
 
     raw_date = args.get("event_date")
     if raw_date:
@@ -289,12 +299,14 @@ def tool_update_reservation(turn: AgentTurn, args: dict[str, Any]) -> dict[str, 
             problems.append("La hora no tiene un formato válido; pídele la hora de inicio.")
         else:
             state["start_time"] = parsed_time.strftime("%H:%M")
+            provided["start_time"] = state["start_time"]
 
     if args.get("duration_hours") is not None:
         try:
             hours = float(args["duration_hours"])
             if 0.5 <= hours <= 12:
                 state["duration_hours"] = hours
+                provided["duration_hours"] = hours
             else:
                 problems.append("La duración debe estar entre 0,5 y 12 horas.")
         except (TypeError, ValueError):
@@ -326,6 +338,10 @@ def tool_update_reservation(turn: AgentTurn, args: dict[str, Any]) -> dict[str, 
         value = str(args.get(key_arg) or "").strip()
         if value:
             state[key_state] = value[:limit]
+            provided[key_state] = state[key_state]
+
+    # Una dirección o un horario nuevos no conservan coordenadas, recargo ni hora de fin de los anteriores.
+    reconcile_changes(before, state, provided)
 
     if state.get("event_date") and state.get("start_time"):
         # La fecha o la hora cambiaron: la disponibilidad anterior ya no vale.
@@ -376,6 +392,7 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
         geo = geocode_address_google(addr_query)
         if geo is not None:
             state["event_lat"], state["event_lng"] = geo
+            state["coords_source"] = "geocode"
 
     c_lat = (
         turn.config.coverage_center_lat
@@ -402,6 +419,8 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
                 float(state["event_lng"]),
             )
             state["route_coords_key"] = route_key
+            state.pop("driving_distance_km", None)
+            state.pop("driving_duration_minutes", None)
             if route is not None:
                 state["driving_distance_km"], state["driving_duration_minutes"] = route
     note: str | None = None
@@ -457,24 +476,32 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
         note = f"{note} {quote['negotiation_note']}".strip() if note else quote["negotiation_note"]
     if note:
         result["nota"] = note
-    if quote.get("out_of_coverage"):
+    if quote.get("out_of_coverage") and not _handoff_already_seen(turn, _out_of_coverage_reason()):
         result["accion"] = "El evento está fuera de las zonas del músico: llama a handoff_to_musician."
     return result
 
 
-def _compute_end_time(state: dict[str, Any], start: time | None) -> time | None:
-    explicit_end = _parse_time(state.get("end_time"))
-    if explicit_end is not None:
-        return explicit_end
-    if start is None:
-        return None
-    try:
-        hours = float(state.get("duration_hours") or 1.0)
-    except (TypeError, ValueError):
-        hours = 1.0
-    hours = max(0.5, min(12.0, hours))
-    dt_end = datetime.combine(date(2000, 1, 1), start) + timedelta(minutes=int(round(hours * 60)))
-    return dt_end.time()
+def _out_of_coverage_reason() -> str:
+    from app.services.musician_assistant import OUT_OF_COVERAGE_REASON
+
+    return OUT_OF_COVERAGE_REASON
+
+
+def _handoff_already_seen(turn: AgentTurn, reason: str) -> bool:
+    """El músico ya vio esta derivación y reactivó la IA, y el cliente no cambió los datos del evento en este turno."""
+    return turn.state.get("escalation_seen") == reason[:255] and "update_reservation" not in turn.tools_used
+
+
+def _compute_end_time(state: dict[str, Any], start: time | None, default_hours: float = 1.0) -> time | None:
+    return _parse_time(state.get("end_time")) or end_time_for(start, state.get("duration_hours") or default_hours)
+
+
+def _event_end(turn: AgentTurn, start: time | None) -> time | None:
+    """Hora de fin del evento: la que dijo el cliente, la de su duración o la del paquete que se le cotiza."""
+    from app.services.musician_assistant import calculate_smart_quote
+
+    package = calculate_smart_quote(turn.profile, turn.config, members_count=turn.state.get("members_count"))
+    return _compute_end_time(turn.state, start, package["duration_hours"])
 
 
 def tool_check_availability(turn: AgentTurn, _args: dict[str, Any]) -> dict[str, Any]:
@@ -484,7 +511,7 @@ def tool_check_availability(turn: AgentTurn, _args: dict[str, Any]) -> dict[str,
     start = _parse_time(turn.state.get("start_time"))
     if not ev_date or not start:
         return {"error": "Faltan la fecha y la hora para revisar la agenda.", "missing": _missing(turn)}
-    end = _compute_end_time(turn.state, start)
+    end = _event_end(turn, start)
     ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, end)
     turn.state["availability_ok"] = bool(ok)
     return {"disponible": bool(ok), "detalle": reason}
@@ -516,7 +543,7 @@ def tool_create_booking_link(turn: AgentTurn, _args: dict[str, Any]) -> dict[str
             return {"error": "El evento está fuera de cobertura: usa handoff_to_musician."}
     ev_date = _parse_date(turn.state.get("event_date"))
     start = _parse_time(turn.state.get("start_time"))
-    end = _compute_end_time(turn.state, start)
+    end = _event_end(turn, start)
     ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, end)
     turn.state["availability_ok"] = bool(ok)
     if not ok:
@@ -554,16 +581,14 @@ def tool_ask_musician(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def tool_handoff(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
-    from app.services.booking_notifications import notify_user
+    from app.services.musician_assistant import escalate_to_musician
 
-    reason = str(args.get("reason") or "El asistente necesita tu ayuda.").strip()[:300]
-    turn.conversation.status = "needs_musician"
-    turn.conversation.escalation_reason = reason
-    notify_user(
+    reason = str(args.get("reason") or "El asistente necesita tu ayuda.").strip()[:255]
+    escalate_to_musician(
         turn.db,
         user=turn.user,
-        type="assistant_escalation",
-        title="Tu asistente requiere tu intervención",
+        conversation=turn.conversation,
+        reason=reason,
         message=f"Un cliente ({turn.conversation.client_name or turn.conversation.client_phone or 'Chat'}): {reason}",
     )
     turn.handed_off = True
@@ -571,6 +596,7 @@ def tool_handoff(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def tool_reset_reservation(turn: AgentTurn, _args: dict[str, Any]) -> dict[str, Any]:
+    clear_location_results(turn.state)
     for key in (
         "event_date",
         "start_time",
@@ -585,7 +611,9 @@ def tool_reset_reservation(turn: AgentTurn, _args: dict[str, Any]) -> dict[str, 
         "calculated_price",
         "quote_summary",
         "requested_discount",
+        "discount_round",
         "date_conflict",
+        "escalation_seen",
     ):
         turn.state.pop(key, None)
     turn.conversation.last_booking_link_id = None
@@ -890,11 +918,11 @@ def run_agent_turn(
     reply = ""
     for _round in range(MAX_ROUNDS):
         if rounds > 0 and not consume_extra_call(db):
-            return None
+            break
         response = _interactions_call(system_prompt, steps)
         rounds += 1
         if response is None:
-            return None
+            break
         calls = [s for s in (response.get("steps") or []) if s.get("type") == "function_call"]
         if response.get("status") == "requires_action" and calls:
             steps = steps + list(response.get("steps") or [])
@@ -912,15 +940,18 @@ def run_agent_turn(
             continue
         reply = _final_text(response)
         break
-    if not reply:
+    if not reply and not turn.handed_off:
         return None
-    if not turn.handed_off and ((turn.quote_result or {}).get("out_of_coverage") or turn.escalation):
+    forced_reason = turn.escalation or (
+        _out_of_coverage_reason() if (turn.quote_result or {}).get("out_of_coverage") else None
+    )
+    if not turn.handed_off and forced_reason and not _handoff_already_seen(turn, forced_reason):
         # Igual que el motor por reglas: fuera de cobertura o un evento que el músico quiere atender él se deriva
         # siempre, aunque el modelo no lo haya pedido.
         execute_tool(
             turn,
             "handoff_to_musician",
-            {"reason": turn.escalation or "Evento fuera de las zonas de cobertura configuradas"},
+            {"reason": forced_reason},
         )
 
     allowed_urls = []
@@ -941,6 +972,13 @@ def run_agent_turn(
         allowed_urls=allowed_urls,
         today=_lima_today(),
     )
+    if turn.handed_off:
+        # Si el modelo falló o su respuesta no es válida, el cliente igual debe saber que lo atenderá el músico.
+        if problems or not reply:
+            logger.warning("Se envía el aviso fijo de derivación: %s", "; ".join(problems) or "sin respuesta del modelo")
+            reply, problems = HANDOFF_REPLY, []
+        elif not re.search(r"m[uú]sico", reply, flags=re.IGNORECASE):
+            reply = f"{reply}\n\n{HANDOFF_REPLY}"
     if turn.booking_link_url and turn.booking_link_url not in reply:
         reply = f"{reply}\n\n👉 {turn.booking_link_url}"
     if problems:

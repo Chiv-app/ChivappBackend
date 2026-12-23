@@ -503,7 +503,8 @@ def test_musician_can_block_contact_from_conversation(client, db_session):
     _login(client, musician)
     res = client.post(f"/api/v1/assistant/conversations/{conv.id}/block-contact")
     assert res.status_code == 200
-    assert res.json()["status"] == "paused_by_musician"
+    assert res.json()["status"] == "ignored_personal"
+    assert res.json()["is_blocked"] is True
     ch = db_session.query(MusicianWhatsAppChannel).filter_by(user_id=musician.id).one()
     assert normalize_phone("51987654321") in (ch.ignored_phones or [])
 

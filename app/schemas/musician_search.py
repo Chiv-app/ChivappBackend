@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, time
 from pydantic import BaseModel, Field
 from typing import Annotated, List
 
@@ -15,6 +15,8 @@ class MusicianSearchFilters(BaseModel):
     min_price_per_event: float | None = None
     max_price_per_event: float | None = None
     available_date: date | None = None
+    # Opcional junto con available_date: exige que esa hora esté libre.
+    available_time: time | None = None
     profile_type: ProfileType | None = None
     group_sizes: List[GroupSize] | None = Field(default=None, max_length=5)
     # El músico debe animar todos los tipos de evento elegidos.

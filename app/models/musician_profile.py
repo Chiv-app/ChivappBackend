@@ -27,6 +27,10 @@ class MusicianProfile(Base):
             "group_size IS NULL OR group_size IN ('2', '3', '4-5', '6-8', '9+')",
             name="ck_musician_profile_group_size",
         ),
+        CheckConstraint(
+            "identity_status IN ('none', 'pending', 'approved', 'rejected')",
+            name="ck_musician_profile_identity_status",
+        ),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -116,6 +120,13 @@ class MusicianProfile(Base):
     submitted_at = Column(UTCDateTime, nullable=True)
     published_at = Column(UTCDateTime, nullable=True)
     rejection_reason = Column(String, nullable=True)
+
+    # Verificación del documento: "none", "pending", "approved" o "rejected". No afecta a la publicación
+    # (ver app/services/profile_identity.py). Es de la persona: igual en todos sus perfiles.
+    identity_status = Column(String(16), nullable=False, default="none", server_default="none", index=True)
+    identity_rejection_reason = Column(String, nullable=True)
+    identity_submitted_at = Column(UTCDateTime, nullable=True)
+    identity_reviewed_at = Column(UTCDateTime, nullable=True)
 
     rating_avg = Column(Numeric(2, 1), nullable=True)
     rating_count = Column(Integer, nullable=True)

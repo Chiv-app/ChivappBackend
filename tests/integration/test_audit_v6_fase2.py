@@ -72,6 +72,8 @@ def _seed_parties_and_booking(
     musician = MusicianProfile(
         user_id=musician_user.id,
         stage_name=f"Mariachi F2 {suffix}",
+        payout_method="yape_plin",
+        payout_phone="999888777",
         slug=f"mariachi-f2-{suffix}",
         bio="Bio de prueba",
         genres=["Mariachi"],

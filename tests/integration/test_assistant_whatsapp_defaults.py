@@ -57,16 +57,19 @@ def _musician_with_member(db: Session) -> User:
     return user
 
 
-def test_canal_nuevo_filtra_integrantes_y_chats_personales_por_defecto(db_session: Session):
+def test_canal_nuevo_responde_a_todos_por_defecto(db_session: Session):
     user = _musician_with_member(db_session)
     channel = get_or_create_whatsapp_channel(db_session, user)
-    assert channel.ignore_ensemble_members is True
-    assert channel.ignore_personal_chats is True
+    assert channel.ignore_ensemble_members is False
+    assert channel.ignore_personal_chats is False
+    assert channel.ignored_phones == []
 
 
-def test_integrante_se_ignora_con_el_flag_por_defecto(db_session: Session):
+def test_integrante_se_ignora_si_el_musico_enciende_el_ajuste(db_session: Session):
     user = _musician_with_member(db_session)
     channel = get_or_create_whatsapp_channel(db_session, user)
+    channel.ignore_ensemble_members = True
+    db_session.commit()
     ignore, reason = should_ignore_incoming_message(
         db_session,
         user=user,
@@ -79,7 +82,7 @@ def test_integrante_se_ignora_con_el_flag_por_defecto(db_session: Session):
     assert reason and "integrante" in reason.lower()
 
 
-def test_integrante_recibe_respuesta_si_el_musico_desactiva_el_flag(db_session: Session):
+def test_integrante_recibe_respuesta_con_el_ajuste_apagado(db_session: Session):
     user = _musician_with_member(db_session)
     channel = get_or_create_whatsapp_channel(db_session, user)
     channel.ignore_ensemble_members = False

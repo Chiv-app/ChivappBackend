@@ -23,6 +23,10 @@ MAX_PROFILES_PER_USER = 3
 # Datos de la persona: iguales en todos sus perfiles. El nombre completo vive en la cuenta.
 PERSON_FIELDS: tuple[str, ...] = (
     "id_document_url",
+    "identity_status",
+    "identity_rejection_reason",
+    "identity_submitted_at",
+    "identity_reviewed_at",
     "signature_image_url",
     "payout_method",
     "payout_bank_name",
@@ -204,6 +208,7 @@ def profile_summary(profile: MusicianProfile) -> dict[str, Any]:
         "profile_type": profile.profile_type or "solo",
         "group_size": profile.group_size,
         "status": profile.status,
+        "identity_status": profile.identity_status or "none",
         "is_primary": bool(profile.is_primary),
         "profile_image_url": profile.profile_image_url,
     }

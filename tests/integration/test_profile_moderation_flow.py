@@ -71,8 +71,10 @@ def _login(client: TestClient, user: User) -> None:
     )
 
 
-def test_submit_goes_to_pending_review_and_get_me_does_not_auto_publish(client: TestClient, db_session: Session):
+def test_submit_publishes_and_leaves_the_document_in_the_review_queue(client: TestClient, db_session: Session):
     user, profile = _create_complete_musician(db_session, status=ProfileStatus.draft, is_verified=False)
+    profile.identity_status = "pending"
+    db_session.commit()
     _login(client, user)
 
     # GET /musician/me no debe autopublicar un borrador completo.
@@ -80,41 +82,82 @@ def test_submit_goes_to_pending_review_and_get_me_does_not_auto_publish(client: 
     assert me_res.status_code == 200
     assert me_res.json()["status"] == "draft"
 
-    # POST /musician/submit lo deja en pending_review (revisión manual obligatoria).
     sub_res = client.post("/api/v1/profiles/musician/submit")
     assert sub_res.status_code == 200, sub_res.text
-    assert sub_res.json()["status"] == "pending_review"
+    assert sub_res.json()["status"] == "published"
+    assert sub_res.json()["identity_status"] == "pending"
 
     db_session.expire_all()
-    assert db_session.get(MusicianProfile, profile.id).status == ProfileStatus.pending_review
-    assert db_session.get(User, user.id).is_verified is False
+    assert db_session.get(User, user.id).is_verified is True
+    # Publicado no es verificado: el público no ve la etiqueta hasta que se apruebe el documento.
+    public = client.get(f"/api/v1/profiles/musicians/{profile.id}")
+    assert public.status_code == 200, public.text
+    assert public.json()["is_verified"] is False
 
 
-def test_submit_requires_verified_email(client: TestClient, db_session: Session):
-    user, _ = _create_complete_musician(db_session, status=ProfileStatus.draft, is_verified=False, email_verified=False)
+def test_submit_without_basics_says_what_is_missing(client: TestClient, db_session: Session):
+    user, profile = _create_complete_musician(db_session)
+    profile.price_per_event = None
+    db_session.commit()
     _login(client, user)
 
     res = client.post("/api/v1/profiles/musician/submit")
     assert res.status_code == 400
-    assert "correo electrónico" in res.json()["detail"].lower()
+    assert "tarifa" in res.json()["detail"].lower()
 
 
-def test_published_profile_commercial_edit_stays_published_but_fullname_demotes(client: TestClient, db_session: Session):
+def test_changing_the_legal_name_asks_for_review_again_without_unpublishing(client: TestClient, db_session: Session):
     user, profile = _create_complete_musician(db_session, status=ProfileStatus.published, is_verified=True)
+    profile.identity_status = "approved"
+    db_session.commit()
     _login(client, user)
 
-    # Cambio comercial (bio / tarifa): sigue publicado.
     res_bio = client.put(
         "/api/v1/profiles/musician",
         json={"bio": "Nueva biografía comercial con más de cuarenta caracteres para eventos en todo el Perú."},
     )
     assert res_bio.status_code == 200, res_bio.text
-    assert res_bio.json()["status"] == "published"
+    assert res_bio.json()["identity_status"] == "approved"
 
-    # Cambio de nombre legal (fullname): vuelve a pending_review.
     res_name = client.put("/api/v1/profiles/musician", json={"fullname": "Carlos Alberto Quispe"})
     assert res_name.status_code == 200, res_name.text
-    assert res_name.json()["status"] == "pending_review"
+    assert res_name.json()["status"] == "published"
+    assert res_name.json()["identity_status"] == "pending"
+
+
+def test_rejecting_the_document_keeps_the_profile_published(client: TestClient, db_session: Session):
+    admin = _create_user(db_session, role=UserRole.admin, verified=True)
+    user, profile = _create_complete_musician(db_session, status=ProfileStatus.published, is_verified=True)
+    profile.identity_status = "pending"
+    db_session.commit()
+    _login(client, admin)
+
+    queue = client.get("/api/v1/admin/musicians", params={"status": "pending_review"})
+    assert str(profile.id) in [item["id"] for item in queue.json()]
+
+    res = client.post(
+        f"/api/v1/admin/musicians/{profile.id}/reject", json={"rejection_reason": "La foto está borrosa."}
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["status"] == "published"
+    assert res.json()["identity_status"] == "rejected"
+    assert res.json()["identity_rejection_reason"] == "La foto está borrosa."
+
+    db_session.expire_all()
+    assert db_session.get(User, user.id).is_verified is True
+    queue = client.get("/api/v1/admin/musicians", params={"status": "pending_review"})
+    assert str(profile.id) not in [item["id"] for item in queue.json()]
+
+
+def test_a_suspended_musician_cannot_be_booked(db_session: Session):
+    """D10: suspender la cuenta corta las reservas, aunque el perfil siga publicado."""
+    from app.services.profile_visibility import is_profile_public
+
+    user, profile = _create_complete_musician(db_session, status=ProfileStatus.published, is_verified=True)
+    assert is_profile_public(profile) is True
+    user.is_active = False
+    db_session.commit()
+    assert is_profile_public(profile) is False
 
 
 def test_admin_unpublish_requires_reason_notifies_and_stays_unpublished_on_reload(client: TestClient, db_session: Session):
@@ -167,3 +210,17 @@ def test_admin_unverify_user_requires_reason_and_notifies(client: TestClient, db
     notifs = db_session.query(Notification).filter(Notification.user_id == musician_user.id, Notification.type == "account_unverified").all()
     assert len(notifs) == 1
     assert "revalidación" in notifs[0].message
+
+
+def test_a_client_can_edit_their_profile(client: TestClient, db_session: Session):
+    from app.models.contractor_profile import ContractorProfile
+
+    user = _create_user(db_session, role=UserRole.contractor, verified=True)
+    db_session.add(ContractorProfile(user_id=user.id, status=ProfileStatus.published, city="Lima"))
+    db_session.commit()
+    _login(client, user)
+
+    res = client.put("/api/v1/profiles/contractor", json={"city": "Cusco", "fullname": "Ana Rojas Vega"})
+    assert res.status_code == 200, res.text
+    assert res.json()["city"] == "Cusco"
+    assert res.json()["status"] == "published"

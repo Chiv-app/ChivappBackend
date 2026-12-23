@@ -63,6 +63,8 @@ def _setup_users(db):
     musician = MusicianProfile(
         user_id=musician_user.id,
         stage_name="Mariachi V4",
+        payout_method="yape_plin",
+        payout_phone="999888777",
         slug=f"mariachi-v4-{musician_user.id.hex[:6]}",
         status=ProfileStatus.published,
         contract_template_title="Contrato V4",
@@ -980,8 +982,8 @@ def test_bug5_03_and_fe5_11_booking_link_requires_signature_and_spanish_complete
     contract_step = next(step for step in validation.steps if step.id == 9)
     assert contract_step.required is True
 
-    # Al no tener documento ni plantilla completa, missing_fields debe estar íntegramente en español
-    assert any("documento" in item.lower() or "contrato" in item.lower() for item in validation.missing_fields)
+    # El documento es opcional: solo da la etiqueta «Verificado».
+    assert not any("documento" in item.lower() for item in validation.missing_fields)
     for label in validation.missing_fields:
         assert "_" not in label  # No debe exponer claves crudas tipo "id_document_url"
 

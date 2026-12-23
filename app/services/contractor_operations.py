@@ -21,6 +21,12 @@ from app.models.booking_complaint import (
 from app.models.musician_profile import MusicianProfile
 from app.models.payment import Payment, PaymentStatus
 from app.schemas.payment import ContractorOperationItem, ContractorOperationsSummary
+from app.services.cancellation_policy import (
+    REFUND_COMPLETED,
+    REFUND_FAILED,
+    REFUND_PENDING_APPROVAL,
+    REFUND_PROCESSING,
+)
 from app.services.platform_payment import musician_portion_of_paid
 
 
@@ -54,6 +60,13 @@ _LIFECYCLE: dict[BookingStatus, tuple[str, str, str, str, str]] = {
         "Firma el contrato y paga el 100 % con Mercado Pago.",
         "Firmar contrato",
     ),
+    BookingStatus.contract_signed: (
+        "contract_sign",
+        "pending_me",
+        "Pagar la reserva",
+        "Ya aceptaste el acuerdo. Paga para confirmar la fecha.",
+        "Pagar",
+    ),
     BookingStatus.change_pending: (
         "change_pending",
         "pending_other",
@@ -76,6 +89,15 @@ _LIFECYCLE: dict[BookingStatus, tuple[str, str, str, str, str]] = {
         "Finalizar",
     ),
 }
+
+# El show terminó y falta que el cliente califique o reclame.
+_CLOSE_SHOW = (
+    "finalize",
+    "pending_me",
+    "Calificar y cerrar",
+    "El show terminó. Cuéntanos cómo te fue.",
+    "Calificar",
+)
 
 _STATUS_SORT = {
     "pending_me": 0,
@@ -144,7 +166,7 @@ def _payment_op_status(status: PaymentStatus) -> str:
         return "done"
     if status == PaymentStatus.refunded:
         return "settled"
-    if status == PaymentStatus.failed:
+    if status in {PaymentStatus.failed, PaymentStatus.rejected}:
         return "rejected"
     return "done"
 
@@ -165,9 +187,16 @@ def build_contractor_operations(
         .order_by(Booking.event_date.desc())
         .all()
     )
-    from app.services.booking_lifecycle import expire_stale_quote_bookings
+    from app.services.booking_lifecycle import (
+        attach_booking_facts,
+        expire_stale_quote_bookings,
+        needs_client_action,
+    )
 
     expire_stale_quote_bookings(db, bookings)
+    attach_booking_facts(db, bookings)
+    # El mismo cálculo que usa la lista de reservas: los dos números siempre coinciden.
+    attention_ids = {b.id for b in bookings if needs_client_action(b)}
 
     total_quoted = Decimal("0.00")
     bookings_active = 0
@@ -263,8 +292,29 @@ def build_contractor_operations(
             )
 
         meta = _LIFECYCLE.get(booking.status)
+        if booking.status == BookingStatus.change_pending and booking.change_requested_by == "musician":
+            meta = (
+                "change_pending",
+                "pending_me",
+                "Te proponen otra fecha",
+                "Revisa la nueva fecha y responde. Mientras tanto sigue vigente la actual.",
+                "Responder",
+            )
+        needs_me = booking.id in attention_ids
+        refund_to_validate = bool(
+            complaint and complaint.refund_status == REFUND_STATUS_AWAITING_VALIDATION
+        )
+        if needs_me and not refund_to_validate and booking.status not in {
+            BookingStatus.accepted,
+            BookingStatus.contract_pending,
+            BookingStatus.contract_signed,
+            BookingStatus.change_pending,
+        }:
+            meta = _CLOSE_SHOW
         if meta:
             kind, op_status, title, subtitle, cta = meta
+            if op_status == "pending_me" and (not needs_me or refund_to_validate):
+                op_status = "pending_other"
             amount = (
                 float(booking.price_agreed)
                 if booking.price_agreed is not None
@@ -307,9 +357,12 @@ def build_contractor_operations(
         amount = float(amount_dec)
         service = float(service_dec)
         fee = float(fee_dec)
-        total_out += amount_dec
-        total_service += service_dec
-        total_fees += fee_dec
+        # Solo es gasto lo que Chivapp tiene retenido o ya entregó; un intento no cobrado no suma.
+        charged = payment.status in {PaymentStatus.retained, PaymentStatus.released}
+        if charged:
+            total_out += amount_dec
+            total_service += service_dec
+            total_fees += fee_dec
         if payment.status == PaymentStatus.released:
             total_released += amount_dec
         elif payment.status == PaymentStatus.retained:
@@ -322,13 +375,14 @@ def build_contractor_operations(
             payment.payment_type or "Pago",
         )
         status_hint = {
-            PaymentStatus.initiated: "Comprobante en revisión",
+            PaymentStatus.initiated: "Pago sin confirmar",
             PaymentStatus.retained: "Pago protegido",
             PaymentStatus.released: "Pagado al artista",
             PaymentStatus.refunded: "Reembolsado",
-            PaymentStatus.failed: "Fallido",
+            PaymentStatus.failed: "No se cobró",
+            PaymentStatus.rejected: "Rechazado, no se cobró",
         }.get(payment.status, payment.status.value)
-        if fee > 0:
+        if fee > 0 and charged:
             status_hint = (
                 f"{status_hint} · servicio S/ {service:.2f} · comisión S/ {fee:.2f}"
             )
@@ -340,7 +394,8 @@ def build_contractor_operations(
                 musician_name=musician_name_by_id.get(booking.musician_id),
                 kind=_payment_kind(payment.payment_type),
                 status=_payment_op_status(payment.status),
-                direction="out",
+                # Sin signo de salida si el dinero nunca salió de la cuenta del cliente.
+                direction="out" if charged or payment.status == PaymentStatus.refunded else "none",
                 title=type_label,
                 subtitle=status_hint,
                 cta_label="Ver reserva",
@@ -350,6 +405,68 @@ def build_contractor_operations(
                 payment_status=payment.status,
                 occurred_at=_safe_occurred_at(payment.created_at),
                 source="payment",
+            )
+        )
+
+    # --- Reembolsos por cancelación: en revisión, por transferir o ya enviados ---
+    complaint_refund_ids = {c.refund_payment_id for c in complaints if c.refund_payment_id}
+    sent_by_booking: dict[UUID, Decimal] = {}
+    for payment in payments:
+        if (
+            (payment.payment_type or "").lower() == "refund"
+            and payment.status == PaymentStatus.refunded
+            and payment.id not in complaint_refund_ids
+        ):
+            sent_by_booking[payment.booking_id] = sent_by_booking.get(
+                payment.booking_id, Decimal("0.00")
+            ) + Decimal(str(payment.amount or 0))
+    for booking in bookings:
+        sent = sent_by_booking.get(booking.id, Decimal("0.00")).quantize(Decimal("0.01"))
+        # Lo devuelto ya salió de lo retenido: se suma a ambos lados para que el neto no cambie.
+        total_out += sent
+        total_in += sent
+        if booking.status != BookingStatus.cancelled:
+            continue
+        refund_dec = Decimal(str(booking.cancellation_refund_amount or 0)).quantize(Decimal("0.01"))
+        refund_meta = {
+            REFUND_PENDING_APPROVAL: (
+                "pending_other",
+                "Reembolso en revisión",
+                "Estamos revisando tu reembolso. Te avisamos cuando se apruebe.",
+            ),
+            REFUND_PROCESSING: (
+                "pending_other",
+                "Reembolso aprobado, falta transferirlo",
+                "Chivapp te lo transferirá y te avisará con el número de operación.",
+            ),
+            REFUND_FAILED: (
+                "pending_other",
+                "Reembolso aprobado, falta transferirlo",
+                "Chivapp te lo transferirá y te avisará con el número de operación.",
+            ),
+            REFUND_COMPLETED: ("settled", "Reembolso enviado", "Chivapp ya te transfirió el dinero."),
+        }.get(booking.cancellation_refund_status or "")
+        if refund_meta is None or (sent <= 0 and refund_dec <= 0):
+            continue
+        op_status, title, subtitle = refund_meta
+        if op_status == "pending_other":
+            total_refund_pending += refund_dec
+        items.append(
+            _base_item(
+                id=f"cancellation-refund:{booking.id}",
+                booking=booking,
+                musician_name=musician_name_by_id.get(booking.musician_id),
+                kind="refund",
+                status=op_status,
+                direction="in",
+                title=title,
+                subtitle=subtitle,
+                cta_label="Ver reserva",
+                amount=float(sent if sent > 0 else refund_dec),
+                occurred_at=_safe_occurred_at(
+                    booking.cancellation_refunded_at, booking.cancelled_at, booking.updated_at
+                ),
+                source="settlement",
             )
         )
 
@@ -432,9 +549,7 @@ def build_contractor_operations(
         )
     )
 
-    pending_me_count = sum(
-        1 for i in items if i.status == "pending_me" and i.source != "payment"
-    )
+    pending_me_count = len(attention_ids)
     pending_other_count = sum(
         1 for i in items if i.status == "pending_other" and i.source != "payment"
     )

@@ -103,6 +103,15 @@ class Booking(Base):
     pending_price_agreed = Column(Numeric(12, 2), nullable=True)
     change_requested_by = Column(String, nullable=True)  # "contractor" | "musician"
     change_requested_at = Column(UTCDateTime, nullable=True)
+    # Reprogramación: fecha propuesta, fecha de la primera contratación (se guarda una sola vez; con ella se
+    # cuentan los días para el reembolso) e historial de propuestas cerradas. Ver services/booking_reschedule.py.
+    pending_event_date = Column(Date, nullable=True)
+    pending_start_time = Column(Time, nullable=True)
+    pending_end_time = Column(Time, nullable=True)
+    original_event_date = Column(Date, nullable=True)
+    original_start_time = Column(Time, nullable=True)
+    original_end_time = Column(Time, nullable=True)
+    date_changes = Column(JSONB, nullable=True)
 
     # Integraciones externas
     calendar_event_id = Column(String, nullable=True)
@@ -120,6 +129,67 @@ class Booking(Base):
     updated_at = Column(UTCDateTime,
                         default=datetime.utcnow,
                         onupdate=datetime.utcnow)
+
+    # Datos derivados (sin columna) que ambas partes ven en la reserva. Ver services/booking_lifecycle.py.
+    @property
+    def quote_expires_at(self):
+        from app.services.booking_lifecycle import quote_expires_at
+
+        return quote_expires_at(self)
+
+    @property
+    def event_ends_at(self):
+        from app.services.booking_lifecycle import booking_event_end_datetime
+
+        return booking_event_end_datetime(self)
+
+    @property
+    def claim_deadline_at(self):
+        from app.services.booking_lifecycle import claim_deadline
+
+        return claim_deadline(self)
+
+    @property
+    def can_claim(self):
+        from app.services.booking_lifecycle import can_client_claim
+
+        return can_client_claim(self)
+
+    @property
+    def can_requote(self):
+        from app.services.booking_lifecycle import can_requote
+
+        return can_requote(self)
+
+    @property
+    def change_expires_at(self):
+        from app.services.booking_lifecycle import date_proposal_expires_at
+
+        return date_proposal_expires_at(self)
+
+    @property
+    def can_reschedule(self):
+        from app.services.booking_reschedule import why_not_reschedulable
+
+        return self.status == BookingStatus.payment_retained and why_not_reschedulable(self) is None
+
+    @property
+    def money_state(self):
+        from app.services.booking_lifecycle import booking_money_state
+
+        return booking_money_state(self)
+
+    @property
+    def needs_client_action(self):
+        from app.services.booking_lifecycle import needs_client_action
+
+        return needs_client_action(self)
+
+    @property
+    def needs_musician_action(self):
+        from app.services.booking_lifecycle import needs_musician_action
+
+        return needs_musician_action(self)
 
     contractor = relationship("ContractorProfile")
     musician = relationship("MusicianProfile")

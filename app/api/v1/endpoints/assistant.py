@@ -8,7 +8,7 @@ import json
 import logging
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
@@ -47,8 +47,21 @@ from app.schemas.assistant import (
     WhatsAppEmbeddedSignupRequest,
 )
 from app.services import whatsapp_embedded_signup as embedded_signup
+from app.services.whatsapp_channel_health import (
+    RECONNECT_MESSAGE,
+    WINDOW_EXPIRED_MESSAGE,
+    clear_channel_error,
+    error_kind,
+    is_reply_window_open,
+    is_unanswered,
+    record_send_result,
+    reply_window_expires_at,
+)
 from app.services.whatsapp_cloud import (
+    WhatsAppSendError,
     dispatch_assistant_whatsapp_reply,
+    last_send_error,
+    reset_send_error,
     send_text_message,
     send_typing_indicator,
 )
@@ -59,13 +72,22 @@ from app.services.assistant_usage import (
     get_user_usage,
 )
 from app.services.assistant_training import get_escalation_rules, record_version
+from app.services.booking_notifications import notify_user
 from app.services.musician_assistant import (
+    BLOCKED_REASON,
+    SILENT_STATUSES,
+    append_message,
+    assistant_chat_link,
     decrypt_whatsapp_token,
     encrypt_whatsapp_token,
     get_or_create_assistant_config,
     get_or_create_whatsapp_channel,
+    mark_last_message_failed,
     pause_for_musician_takeover,
     process_assistant_turn,
+    reactivate_conversation,
+    record_incoming_message,
+    release_unblocked_conversations,
     resume_if_pause_expired,
 )
 from app.services.musician_profiles import list_user_profiles, resolve_active_profile
@@ -81,6 +103,18 @@ AUDIO_UNAVAILABLE_REPLY = (
     "Por ahora no puedo escuchar audios. ¿Me escribes los datos de tu evento "
     "(fecha, hora, lugar y tipo de evento)? Con eso te cotizo enseguida."
 )
+TEXT_ONLY_REPLY = (
+    "Por ahora solo puedo leer mensajes de texto. ¿Me cuentas por escrito en qué te ayudo o los datos de tu evento?"
+)
+# Lo que el asistente no lee, pero debe quedar a la vista del músico en el chat.
+UNSUPPORTED_MESSAGE_LABELS = {
+    "video": "🎬 Video",
+    "document": "📄 Documento",
+    "sticker": "Sticker",
+    "contacts": "👤 Contacto compartido",
+    "unsupported": "Mensaje que WhatsApp no permite mostrar aquí",
+}
+MAX_BLOCKED_PHONES = 1000
 # Tope de un audio descargado de Meta (las notas de voz de WhatsApp pesan mucho menos).
 MAX_AUDIO_BYTES = 5 * 1024 * 1024
 
@@ -140,6 +174,7 @@ def _serialize_config_out(
         max_discount_amount=float(config.max_discount_amount or 0.0),
         max_discount_percent=float(config.max_discount_percent or 0.0),
         custom_instructions=config.custom_instructions,
+        updated_at=config.updated_at,
         tone=config.tone or "cercano",
         voice_examples=[str(e) for e in (config.voice_examples or [])],
         escalation_rules=EscalationRulesItem(**get_escalation_rules(config)),
@@ -177,7 +212,6 @@ def _serialize_whatsapp_channel(channel: MusicianWhatsAppChannel) -> WhatsAppCha
         is_active=bool(channel.is_active),
         auto_pause_on_human_reply=bool(channel.auto_pause_on_human_reply),
         ignore_ensemble_members=bool(channel.ignore_ensemble_members),
-        ignore_personal_chats=bool(channel.ignore_personal_chats),
         ignored_phones=list(channel.ignored_phones or []),
         ignored_contact_labels=dict(channel.ignored_contact_labels or {}),
         webhook_url=webhook_url,
@@ -186,7 +220,59 @@ def _serialize_whatsapp_channel(channel: MusicianWhatsAppChannel) -> WhatsAppCha
         embedded_signup_config_id=embedded_signup.embedded_signup_config_id() or None,
         embedded_signup_available=embedded_signup.is_embedded_signup_configured(),
         connected_at=channel.connected_at,
+        needs_reconnect=bool(channel.phone_number_id)
+        and (channel.last_error_kind == "access" or not decrypt_whatsapp_token(channel.access_token_encrypted)),
+        last_error_message=channel.last_error_message,
+        last_error_at=channel.last_error_at,
     )
+
+
+def _serialize_conversation(conv: AssistantConversation, blocked_phones: set[str]) -> AssistantConversationOut:
+    is_whatsapp = conv.channel == "whatsapp"
+    phone = normalize_phone(conv.client_phone) or conv.client_phone
+    window_expires_at = reply_window_expires_at(conv)
+    return AssistantConversationOut(
+        id=conv.id,
+        profile_id=conv.profile_id,
+        profile_name=conv.profile.stage_name if conv.profile else None,
+        channel=conv.channel,
+        client_phone=conv.client_phone,
+        client_name=conv.client_name,
+        status=conv.status,
+        paused_until=conv.paused_until,
+        escalation_reason=conv.escalation_reason,
+        extracted_data=dict(conv.extracted_data or {}),
+        messages=list(conv.messages or []),
+        last_booking_link_token=(conv.last_booking_link.token if conv.last_booking_link else None),
+        is_blocked=is_whatsapp and bool(phone) and phone in blocked_phones,
+        unanswered=is_unanswered(conv),
+        reply_window_expires_at=window_expires_at,
+        can_reply=not is_whatsapp or is_reply_window_open(conv),
+        last_message_at=conv.last_message_at,
+        created_at=conv.created_at,
+    )
+
+
+def _blocked_phones(channel: MusicianWhatsAppChannel) -> set[str]:
+    return {normalize_phone(p) or p for p in (channel.ignored_phones or []) if p}
+
+
+def _own_conversation(db: Session, user: User, conversation_id: UUID) -> AssistantConversation:
+    conv = (
+        db.query(AssistantConversation)
+        .options(
+            joinedload(AssistantConversation.profile),
+            joinedload(AssistantConversation.last_booking_link),
+        )
+        .filter(
+            AssistantConversation.id == conversation_id,
+            AssistantConversation.user_id == user.id,
+        )
+        .first()
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversación no encontrada.")
+    return conv
 
 
 @router.get("/assistant/config", response_model=MusicianAssistantConfigOut)
@@ -212,18 +298,41 @@ def update_assistant_config(
     profile = _resolve_target_profile(db, current_user, profile_id)
     config = get_or_create_assistant_config(db, profile)
 
-    config.enabled = payload.enabled
-    config.greeting_message = (payload.greeting_message or "").strip() or None
-    config.packages = [pkg.model_dump() for pkg in payload.packages]
-    config.additional_hour_price = payload.additional_hour_price
-    config.zone_surcharges = [z.model_dump() for z in payload.zone_surcharges]
-    config.per_km_rate = payload.per_km_rate
-    config.night_surcharge_amount = payload.night_surcharge_amount
-    config.night_surcharge_start_hour = payload.night_surcharge_start_hour
-    config.special_date_surcharge_percent = payload.special_date_surcharge_percent
-    config.max_discount_amount = payload.max_discount_amount
-    config.max_discount_percent = payload.max_discount_percent
-    config.custom_instructions = (payload.custom_instructions or "").strip() or None
+    if payload.base_updated_at is not None and config.updated_at is not None:
+        base = payload.base_updated_at.replace(tzinfo=None) if payload.base_updated_at.tzinfo is None else (
+            payload.base_updated_at.astimezone(timezone.utc).replace(tzinfo=None)
+        )
+        current = config.updated_at
+        current = current.astimezone(timezone.utc).replace(tzinfo=None) if current.tzinfo is not None else current
+        if current - base > timedelta(milliseconds=5):
+            raise HTTPException(
+                status_code=409,
+                detail="Tu entrenamiento cambió en otra pestaña o dispositivo. Vuelve a cargarlo antes de guardar.",
+            )
+
+    # Solo se escribe lo que la pantalla envió: un formulario incompleto no borra lo que ya estaba guardado.
+    sent = payload.model_fields_set
+    if "packages" in sent:
+        if not payload.packages and config.packages:
+            raise HTTPException(status_code=422, detail="Deja al menos un paquete con su precio para poder cotizar.")
+        config.packages = [pkg.model_dump() for pkg in payload.packages]
+    if "zone_surcharges" in sent:
+        config.zone_surcharges = [z.model_dump() for z in payload.zone_surcharges]
+    for text_field in ("greeting_message", "custom_instructions"):
+        if text_field in sent:
+            setattr(config, text_field, (getattr(payload, text_field) or "").strip() or None)
+    for plain_field in (
+        "enabled",
+        "additional_hour_price",
+        "per_km_rate",
+        "night_surcharge_amount",
+        "night_surcharge_start_hour",
+        "special_date_surcharge_percent",
+        "max_discount_amount",
+        "max_discount_percent",
+    ):
+        if plain_field in sent:
+            setattr(config, plain_field, getattr(payload, plain_field))
     # Los campos de entrenamiento nuevos son opcionales: si la pantalla no los envía, quedan como estaban.
     if payload.tone is not None:
         config.tone = payload.tone
@@ -381,6 +490,7 @@ def connect_whatsapp_channel(
         channel.access_token_encrypted = encrypt_whatsapp_token(payload.access_token.strip())
     channel.connected_at = datetime.utcnow()
     channel.is_active = True
+    clear_channel_error(channel)
 
     db.commit()
     db.refresh(channel)
@@ -446,6 +556,7 @@ def connect_whatsapp_embedded_signup(
     channel.access_token_encrypted = encrypt_whatsapp_token(token)
     channel.connected_at = datetime.utcnow()
     channel.is_active = True
+    clear_channel_error(channel)
     db.commit()
     db.refresh(channel)
 
@@ -472,6 +583,7 @@ def disconnect_whatsapp_channel(
     channel.display_phone_number = None
     channel.access_token_encrypted = None
     channel.connected_at = None
+    clear_channel_error(channel)
     db.commit()
     db.refresh(channel)
     return _serialize_whatsapp_channel(channel)
@@ -491,15 +603,13 @@ def update_whatsapp_channel_settings(
         channel.auto_pause_on_human_reply = payload.auto_pause_on_human_reply
     if payload.ignore_ensemble_members is not None:
         channel.ignore_ensemble_members = payload.ignore_ensemble_members
-    if payload.ignore_personal_chats is not None:
-        channel.ignore_personal_chats = payload.ignore_personal_chats
     if payload.ignored_phones is not None:
         cleaned = []
         for p in payload.ignored_phones:
             np = normalize_phone(p) or (p or "").strip()
             if np and np not in cleaned:
                 cleaned.append(np)
-        channel.ignored_phones = cleaned[:1000]
+        channel.ignored_phones = cleaned[:MAX_BLOCKED_PHONES]
 
     if payload.ignored_contact_labels is not None:
         allowed_phones = set(channel.ignored_phones or [])
@@ -516,6 +626,9 @@ def update_whatsapp_channel_settings(
         channel.ignored_contact_labels = {
             k: v for k, v in existing_labels.items() if k in allowed_phones
         }
+
+    if payload.ignored_phones is not None or payload.ignore_ensemble_members is False:
+        release_unblocked_conversations(db, current_user.id, channel)
 
     db.commit()
     db.refresh(channel)
@@ -543,27 +656,8 @@ def list_assistant_conversations(
     # Las pausas de 10 minutos vencidas se muestran ya reactivadas.
     if any([resume_if_pause_expired(row) for row in rows]):
         db.commit()
-    return [
-        AssistantConversationOut(
-            id=row.id,
-            profile_id=row.profile_id,
-            profile_name=row.profile.stage_name if row.profile else None,
-            channel=row.channel,
-            client_phone=row.client_phone,
-            client_name=row.client_name,
-            status=row.status,
-            paused_until=row.paused_until,
-            escalation_reason=row.escalation_reason,
-            extracted_data=dict(row.extracted_data or {}),
-            messages=list(row.messages or []),
-            last_booking_link_token=(
-                row.last_booking_link.token if row.last_booking_link else None
-            ),
-            last_message_at=row.last_message_at,
-            created_at=row.created_at,
-        )
-        for row in rows
-    ]
+    blocked = _blocked_phones(get_or_create_whatsapp_channel(db, current_user))
+    return [_serialize_conversation(row, blocked) for row in rows]
 
 
 @router.patch("/assistant/conversations/{conversation_id}/status", response_model=AssistantConversationOut)
@@ -573,45 +667,24 @@ def update_assistant_conversation_status(
     db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_user),
 ):
+    """Pausa la IA en un chat o se lo devuelve. Pausar a mano no vence."""
     _assert_musician_user(current_user)
-    conv = (
-        db.query(AssistantConversation)
-        .options(
-            joinedload(AssistantConversation.profile),
-            joinedload(AssistantConversation.last_booking_link),
-        )
-        .filter(
-            AssistantConversation.id == conversation_id,
-            AssistantConversation.user_id == current_user.id,
-        )
-        .first()
-    )
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversación no encontrada.")
-
-    conv.status = payload.status
-    # Pausar o reactivar a mano desde Chivapp no vence: anula la reactivación automática de 10 minutos.
-    conv.paused_until = None
+    conv = _own_conversation(db, current_user, conversation_id)
+    blocked = _blocked_phones(get_or_create_whatsapp_channel(db, current_user))
+    if payload.status == "bot_active":
+        if _serialize_conversation(conv, blocked).is_blocked:
+            raise HTTPException(
+                status_code=409,
+                detail="Este número está en tu lista de bloqueados. Desbloquéalo para que el asistente le responda.",
+            )
+        reactivate_conversation(conv)
+    else:
+        conv.status = "paused_by_musician"
+        conv.paused_until = None
+        conv.escalation_reason = None
     db.commit()
     db.refresh(conv)
-    return AssistantConversationOut(
-        id=conv.id,
-        profile_id=conv.profile_id,
-        profile_name=conv.profile.stage_name if conv.profile else None,
-        channel=conv.channel,
-        client_phone=conv.client_phone,
-        client_name=conv.client_name,
-        status=conv.status,
-        paused_until=conv.paused_until,
-        escalation_reason=conv.escalation_reason,
-        extracted_data=dict(conv.extracted_data or {}),
-        messages=list(conv.messages or []),
-        last_booking_link_token=(
-            conv.last_booking_link.token if conv.last_booking_link else None
-        ),
-        last_message_at=conv.last_message_at,
-        created_at=conv.created_at,
-    )
+    return _serialize_conversation(conv, blocked)
 
 
 @router.post("/assistant/conversations/{conversation_id}/block-contact", response_model=AssistantConversationOut)
@@ -620,59 +693,54 @@ def block_conversation_contact(
     db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_user),
 ):
-    """Agrega el teléfono de esta conversación a la lista de exclusión y pausa la IA en el chat."""
+    """Agrega el teléfono de esta conversación a la lista de bloqueados: el asistente no le responde."""
     _assert_musician_user(current_user)
-    conv = (
-        db.query(AssistantConversation)
-        .options(
-            joinedload(AssistantConversation.profile),
-            joinedload(AssistantConversation.last_booking_link),
-        )
-        .filter(
-            AssistantConversation.id == conversation_id,
-            AssistantConversation.user_id == current_user.id,
-        )
-        .first()
-    )
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversación no encontrada.")
+    conv = _own_conversation(db, current_user, conversation_id)
+    phone = (normalize_phone(conv.client_phone) or conv.client_phone) if conv.client_phone else None
+    if conv.channel != "whatsapp" or not phone:
+        raise HTTPException(status_code=422, detail="Solo puedes bloquear chats de WhatsApp con número de teléfono.")
 
-    norm_phone = normalize_phone(conv.client_phone) if conv.client_phone else None
-    if norm_phone:
-        wa_channel = get_or_create_whatsapp_channel(db, current_user)
-        existing = list(wa_channel.ignored_phones or [])
-        norm_existing = [normalize_phone(p) or p for p in existing if p]
-        if norm_phone not in norm_existing:
-            norm_existing.append(norm_phone)
-        wa_channel.ignored_phones = norm_existing[:1000]
-        if conv.client_name and conv.client_name.strip():
-            labels = dict(wa_channel.ignored_contact_labels or {})
-            labels[norm_phone] = conv.client_name.strip()[:80]
-            wa_channel.ignored_contact_labels = labels
+    wa_channel = get_or_create_whatsapp_channel(db, current_user)
+    phones = list(dict.fromkeys(normalize_phone(p) or p for p in (wa_channel.ignored_phones or []) if p))
+    if phone not in phones:
+        if len(phones) >= MAX_BLOCKED_PHONES:
+            raise HTTPException(status_code=422, detail=f"Puedes bloquear hasta {MAX_BLOCKED_PHONES} números.")
+        phones.append(phone)
+    wa_channel.ignored_phones = phones
+    if conv.client_name and conv.client_name.strip():
+        labels = dict(wa_channel.ignored_contact_labels or {})
+        labels.setdefault(phone, conv.client_name.strip()[:80])
+        wa_channel.ignored_contact_labels = labels
 
-    conv.status = "paused_by_musician"
+    conv.status = "ignored_personal"
     conv.paused_until = None
-    conv.escalation_reason = "Contacto agregado a tu lista de números excluidos"
+    conv.escalation_reason = BLOCKED_REASON
     db.commit()
     db.refresh(conv)
-    return AssistantConversationOut(
-        id=conv.id,
-        profile_id=conv.profile_id,
-        profile_name=conv.profile.stage_name if conv.profile else None,
-        channel=conv.channel,
-        client_phone=conv.client_phone,
-        client_name=conv.client_name,
-        status=conv.status,
-        paused_until=conv.paused_until,
-        escalation_reason=conv.escalation_reason,
-        extracted_data=dict(conv.extracted_data or {}),
-        messages=list(conv.messages or []),
-        last_booking_link_token=(
-            conv.last_booking_link.token if conv.last_booking_link else None
-        ),
-        last_message_at=conv.last_message_at,
-        created_at=conv.created_at,
-    )
+    return _serialize_conversation(conv, _blocked_phones(wa_channel))
+
+
+@router.delete("/assistant/conversations/{conversation_id}/block-contact", response_model=AssistantConversationOut)
+def unblock_conversation_contact(
+    conversation_id: UUID,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """Quita el teléfono de la lista de bloqueados: el asistente vuelve a responderle."""
+    _assert_musician_user(current_user)
+    conv = _own_conversation(db, current_user, conversation_id)
+    phone = normalize_phone(conv.client_phone) or conv.client_phone
+    wa_channel = get_or_create_whatsapp_channel(db, current_user)
+    wa_channel.ignored_phones = [
+        p for p in dict.fromkeys(normalize_phone(p) or p for p in (wa_channel.ignored_phones or []) if p) if p != phone
+    ]
+    wa_channel.ignored_contact_labels = {
+        k: v for k, v in dict(wa_channel.ignored_contact_labels or {}).items() if (normalize_phone(k) or k) != phone
+    }
+    release_unblocked_conversations(db, current_user.id, wa_channel)
+    db.commit()
+    db.refresh(conv)
+    return _serialize_conversation(conv, _blocked_phones(wa_channel))
 
 
 def _to_whatsapp_e164(phone: str) -> str:
@@ -716,7 +784,7 @@ def _can_auto_interact_whatsapp(
         .first()
     )
     resume_if_pause_expired(existing_conv)
-    if existing_conv and existing_conv.status in ("paused_by_musician", "ignored_personal"):
+    if existing_conv and existing_conv.status in SILENT_STATUSES:
         return False
 
     ignored, _ = should_ignore_incoming_message(
@@ -730,6 +798,47 @@ def _can_auto_interact_whatsapp(
     return not ignored
 
 
+def deliver_musician_message(db: Session, user: User, conv: AssistantConversation, text_body: str) -> None:
+    """Envía al cliente un mensaje del músico y lo guarda en el chat. Lanza HTTPException si WhatsApp no lo acepta."""
+    if conv.channel == "whatsapp":
+        if not conv.client_phone:
+            raise HTTPException(status_code=400, detail="Esta conversación no tiene un número de WhatsApp asociado.")
+        wa_channel = get_or_create_whatsapp_channel(db, user)
+        access_token = decrypt_whatsapp_token(wa_channel.access_token_encrypted)
+        if not wa_channel.phone_number_id or not access_token:
+            raise HTTPException(
+                status_code=400,
+                detail="Conecta tu canal de WhatsApp Business antes de enviar mensajes desde Chivapp.",
+            )
+        if not is_reply_window_open(conv):
+            raise HTTPException(status_code=409, detail=WINDOW_EXPIRED_MESSAGE)
+        reset_send_error()
+        sent = _send_whatsapp_cloud_message(
+            phone_number_id=wa_channel.phone_number_id,
+            access_token=access_token,
+            to_phone=_to_whatsapp_e164(conv.client_phone),
+            text=text_body,
+        )
+        error = last_send_error()
+        # El músico ve el error aquí mismo: se guarda para mostrar «Reconectar», sin mandarle además una notificación.
+        record_send_result(db, user=user, channel=wa_channel, ok=sent, error=error, notify=False)
+        if not sent:
+            db.commit()
+            kind = error_kind(error)
+            if kind == "window":
+                raise HTTPException(status_code=409, detail=WINDOW_EXPIRED_MESSAGE)
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    RECONNECT_MESSAGE
+                    if kind == "access"
+                    else "WhatsApp no aceptó el mensaje y el cliente no lo recibió. Inténtalo de nuevo en un momento."
+                ),
+            )
+
+    append_message(conv, "musician", text_body)
+
+
 @router.post("/assistant/conversations/{conversation_id}/reply", response_model=AssistantConversationOut)
 def send_manual_musician_reply(
     conversation_id: UUID,
@@ -737,83 +846,18 @@ def send_manual_musician_reply(
     db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_user),
 ):
-    """Permite al músico responder directamente desde Chivapp; si es WhatsApp, lo envía por Cloud API y pausa la IA."""
+    """El músico responde desde Chivapp. La IA se pausa 10 minutos, salvo en un chat derivado, donde sigue callada."""
     _assert_musician_user(current_user)
-    conv = (
-        db.query(AssistantConversation)
-        .options(
-            joinedload(AssistantConversation.profile),
-            joinedload(AssistantConversation.last_booking_link),
-        )
-        .filter(
-            AssistantConversation.id == conversation_id,
-            AssistantConversation.user_id == current_user.id,
-        )
-        .first()
-    )
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversación no encontrada.")
-
+    conv = _own_conversation(db, current_user, conversation_id)
     text_body = payload.message.strip()
     if not text_body:
         raise HTTPException(status_code=400, detail="Escribe un mensaje antes de enviar.")
-
-    if conv.channel == "whatsapp":
-        if not conv.client_phone:
-            raise HTTPException(status_code=400, detail="Esta conversación no tiene un número de WhatsApp asociado.")
-        wa_channel = get_or_create_whatsapp_channel(db, current_user)
-        access_token = decrypt_whatsapp_token(wa_channel.access_token_encrypted)
-        if not wa_channel.phone_number_id or not access_token:
-            raise HTTPException(
-                status_code=400,
-                detail="Conecta tu canal de WhatsApp Business antes de enviar mensajes desde Chivapp.",
-            )
-        sent = _send_whatsapp_cloud_message(
-            phone_number_id=wa_channel.phone_number_id,
-            access_token=access_token,
-            to_phone=_to_whatsapp_e164(conv.client_phone),
-            text=text_body,
-        )
-        if not sent:
-            raise HTTPException(
-                status_code=502,
-                detail="Meta WhatsApp no aceptó el envío (puede haber vencido la ventana de 24 h o el token).",
-            )
-
-    msgs = list(conv.messages or [])
-    msgs.append(
-        {
-            "id": uuid.uuid4().hex[:12],
-            "sender": "musician",
-            "text": text_body,
-            "media_type": "text",
-            "created_at": datetime.utcnow().isoformat(),
-            "booking_link_token": None,
-        }
-    )
-    conv.messages = msgs
-    pause_for_musician_takeover(conv)
-    conv.last_message_at = datetime.utcnow()
+    deliver_musician_message(db, current_user, conv, text_body)
+    if conv.status != "ignored_personal" and not (conv.status == "paused_by_musician" and conv.paused_until is None):
+        pause_for_musician_takeover(conv)
     db.commit()
     db.refresh(conv)
-    return AssistantConversationOut(
-        id=conv.id,
-        profile_id=conv.profile_id,
-        profile_name=conv.profile.stage_name if conv.profile else None,
-        channel=conv.channel,
-        client_phone=conv.client_phone,
-        client_name=conv.client_name,
-        status=conv.status,
-        paused_until=conv.paused_until,
-        escalation_reason=conv.escalation_reason,
-        extracted_data=dict(conv.extracted_data or {}),
-        messages=list(conv.messages or []),
-        last_booking_link_token=(
-            conv.last_booking_link.token if conv.last_booking_link else None
-        ),
-        last_message_at=conv.last_message_at,
-        created_at=conv.created_at,
-    )
+    return _serialize_conversation(conv, _blocked_phones(get_or_create_whatsapp_channel(db, current_user)))
 
 
 # --- Meta WhatsApp Cloud API Official Webhook ---
@@ -912,6 +956,17 @@ def _handle_account_update(db: Session, value: dict[str, Any], processed_results
         channel.display_phone_number = None
         channel.access_token_encrypted = None
         channel.connected_at = None
+        clear_channel_error(channel)
+        owner = db.get(User, channel.user_id)
+        if owner is not None:
+            notify_user(
+                db,
+                user=owner,
+                type="assistant_whatsapp_error",
+                title="Tu WhatsApp se desconectó de Chivapp",
+                message="Tu asistente dejó de responder a tus clientes. Vuelve a conectar tu número para reactivarlo.",
+                meta={"link": "/musician/assistant?tab=whatsapp"},
+            )
         processed_results.append({"type": "partner_removed", "user_id": str(channel.user_id)})
     if channels:
         db.commit()
@@ -926,6 +981,97 @@ def _has_running_event_loop() -> bool:
         return False
 
 
+def _finish_whatsapp_turn(
+    db: Session,
+    *,
+    user: User,
+    channel: MusicianWhatsAppChannel,
+    turn_res: dict[str, Any],
+    from_phone: str,
+) -> bool | None:
+    """Envía la respuesta del turno. Si WhatsApp no la acepta, el chat queda marcado sin responder y se avisa al músico."""
+    reply_text = turn_res.get("reply")
+    if not reply_text:
+        return None
+    link_obj = turn_res.get("booking_link")
+    booking_link_url = turn_res.get("booking_link_url")
+    if not booking_link_url and link_obj is not None:
+        frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
+        booking_link_url = f"{frontend_base}/p/{link_obj.token}"
+    access_token = decrypt_whatsapp_token(channel.access_token_encrypted)
+    reset_send_error()
+    if access_token:
+        ok = dispatch_assistant_whatsapp_reply(
+            phone_number_id=channel.phone_number_id,
+            access_token=access_token,
+            to_phone=from_phone,
+            reply_text=reply_text,
+            booking_link_url=booking_link_url,
+            whatsapp_actions=turn_res.get("whatsapp_actions"),
+        )
+        error = last_send_error()
+    else:
+        ok, error = False, WhatsAppSendError(code="token_missing", message="El canal no tiene un acceso válido.")
+    conversation = turn_res["conversation"]
+    if not ok:
+        mark_last_message_failed(conversation)
+    record_send_result(db, user=user, channel=channel, ok=ok, error=error, link=assistant_chat_link(conversation))
+    db.commit()
+    return ok
+
+
+def _store_unattended_message(
+    db: Session,
+    *,
+    user: User,
+    channel: MusicianWhatsAppChannel,
+    from_phone: str,
+    client_name: str,
+    text: str,
+    media_type: str = "text",
+    notice: str | None = None,
+) -> None:
+    """Guarda en el chat un mensaje que el asistente no pudo atender y, si corresponde, le pide al cliente que escriba."""
+    can_reply = bool(notice) and _can_auto_interact_whatsapp(db, user, channel, from_phone)
+    conversation = record_incoming_message(
+        db, user=user, client_phone=from_phone, client_name=client_name, text=text, media_type=media_type
+    )
+    if can_reply:
+        access_token = decrypt_whatsapp_token(channel.access_token_encrypted)
+        reset_send_error()
+        ok = bool(access_token) and _send_whatsapp_cloud_message(
+            phone_number_id=channel.phone_number_id,
+            access_token=access_token,
+            to_phone=from_phone,
+            text=notice,
+        )
+        error = last_send_error() if access_token else WhatsAppSendError(code="token_missing")
+        append_message(conversation, "assistant", notice, **({} if ok else {"delivery": "failed"}))
+        record_send_result(db, user=user, channel=channel, ok=ok, error=error, link=assistant_chat_link(conversation))
+    db.commit()
+
+
+def _keep_failed_message(db: Session, user_id: Any, from_phone: str, client_name: str, text: str) -> None:
+    """Un fallo interno no debe perder el mensaje del cliente: queda en el chat como sin responder y se avisa al músico."""
+    try:
+        user = db.get(User, user_id)
+        if user is None or not from_phone or not (text or "").strip():
+            return
+        conversation = record_incoming_message(db, user=user, client_phone=from_phone, client_name=client_name, text=text)
+        notify_user(
+            db,
+            user=user,
+            type="assistant_whatsapp_error",
+            title="Un cliente quedó sin respuesta",
+            message=f"Tu asistente no pudo responder a {conversation.client_name or 'un cliente'}. Revisa el chat y contéstale.",
+            meta={"conversation_id": str(conversation.id), "link": assistant_chat_link(conversation)},
+        )
+        db.commit()
+    except Exception:
+        logger.exception("No se pudo guardar el mensaje de WhatsApp que falló.")
+        db.rollback()
+
+
 def _process_debounced_whatsapp_burst(combined_text: str, meta: dict[str, Any]) -> None:
     """Procesa una ráfaga agrupada de mensajes de WhatsApp en una sesión de BD independiente."""
     from app.db.session import SessionLocal
@@ -936,7 +1082,6 @@ def _process_debounced_whatsapp_burst(combined_text: str, meta: dict[str, Any]) 
         phone_number_id = str(meta.get("phone_number_id") or "")
         from_phone = str(meta.get("from_phone") or "")
         client_name = str(meta.get("client_name") or "Cliente WhatsApp")
-        access_token = meta.get("access_token")
         musician_user = db.get(User, user_id)
         if not musician_user:
             return
@@ -950,21 +1095,10 @@ def _process_debounced_whatsapp_burst(combined_text: str, meta: dict[str, Any]) 
         )
         reply_text = turn_res.get("reply")
         conversation_obj = turn_res["conversation"]
-        link_obj = turn_res.get("booking_link")
-        booking_link_url = turn_res.get("booking_link_url")
-        if not booking_link_url and link_obj is not None:
-            frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
-            booking_link_url = f"{frontend_base}/p/{link_obj.token}"
-        sent_ok: bool | None = None
-        if reply_text and access_token:
-            sent_ok = dispatch_assistant_whatsapp_reply(
-                phone_number_id=phone_number_id,
-                access_token=access_token,
-                to_phone=from_phone,
-                reply_text=reply_text,
-                booking_link_url=booking_link_url,
-                whatsapp_actions=turn_res.get("whatsapp_actions"),
-            )
+        channel = get_or_create_whatsapp_channel(db, musician_user)
+        sent_ok = _finish_whatsapp_turn(
+            db, user=musician_user, channel=channel, turn_res=turn_res, from_phone=from_phone
+        )
         logger.info(
             "WhatsApp ráfaga procesada: phone_number_id=%s estado=%s respuesta=%s enviada=%s",
             phone_number_id,
@@ -975,6 +1109,7 @@ def _process_debounced_whatsapp_burst(combined_text: str, meta: dict[str, Any]) 
     except Exception:
         logger.exception("Falló el procesamiento agrupado de mensajes de WhatsApp.")
         db.rollback()
+        _keep_failed_message(db, meta.get("user_id"), str(meta.get("from_phone") or ""), str(meta.get("client_name") or "Cliente WhatsApp"), combined_text)
     finally:
         db.close()
 
@@ -1032,9 +1167,9 @@ def _handle_musician_echo(
             conv.last_message_at = datetime.utcnow()
 
     paused = False
-    # Una pausa sin vencimiento (manual, anti-spam, contacto excluido) o un chat personal no se tocan.
+    # Una pausa sin vencimiento (manual, anti-spam), un chat derivado o un número bloqueado no se tocan: ya callan.
     if channel.auto_pause_on_human_reply and (
-        conv.status == "bot_active" or (conv.status == "paused_by_musician" and conv.paused_until is not None)
+        conv.status in ("bot_active", "link_sent") or (conv.status == "paused_by_musician" and conv.paused_until is not None)
     ):
         pause_for_musician_takeover(conv)
         paused = True
@@ -1153,6 +1288,7 @@ def _process_meta_whatsapp_webhook(db: Session, payload: dict[str, Any]) -> dict
                     continue
 
                 msg_type = msg.get("type")
+                client_name = contacts_map.get(from_phone) or "Cliente WhatsApp"
                 text_body: str | None = None
                 audio_b64: str | None = None
                 audio_mime = "audio/ogg"
@@ -1175,15 +1311,15 @@ def _process_meta_whatsapp_webhook(db: Session, payload: dict[str, Any]) -> dict
                     if caption:
                         text_body = caption
                     else:
-                        if access_token and _can_auto_interact_whatsapp(
-                            db, musician_user, channel, from_phone
-                        ):
-                            _send_whatsapp_cloud_message(
-                                phone_number_id=phone_number_id,
-                                access_token=access_token,
-                                to_phone=from_phone,
-                                text="Por ahora solo puedo leer mensajes de texto. ¿Me cuentas por escrito en qué te ayudo o los datos de tu evento?",
-                            )
+                        _store_unattended_message(
+                            db,
+                            user=musician_user,
+                            channel=channel,
+                            from_phone=from_phone,
+                            client_name=client_name,
+                            text="📷 Foto",
+                            notice=TEXT_ONLY_REPLY,
+                        )
                         processed_results.append({"type": "image_without_caption", "client_phone": from_phone})
                         continue
                 elif msg_type == "interactive":
@@ -1206,18 +1342,34 @@ def _process_meta_whatsapp_webhook(db: Session, payload: dict[str, Any]) -> dict
                             access_token,
                         )
                     if not text_body and not audio_b64:
-                        if access_token and _can_auto_interact_whatsapp(
-                            db, musician_user, channel, from_phone
-                        ):
-                            _send_whatsapp_cloud_message(
-                                phone_number_id=phone_number_id,
-                                access_token=access_token,
-                                to_phone=from_phone,
-                                text=AUDIO_UNAVAILABLE_REPLY,
-                            )
+                        _store_unattended_message(
+                            db,
+                            user=musician_user,
+                            channel=channel,
+                            from_phone=from_phone,
+                            client_name=client_name,
+                            text="🎤 Audio que no se pudo escuchar",
+                            media_type="audio",
+                            notice=AUDIO_UNAVAILABLE_REPLY,
+                        )
                         processed_results.append({"type": "audio_unavailable", "client_phone": from_phone})
                         continue
+                elif msg_type in UNSUPPORTED_MESSAGE_LABELS:
+                    _store_unattended_message(
+                        db,
+                        user=musician_user,
+                        channel=channel,
+                        from_phone=from_phone,
+                        client_name=client_name,
+                        text=((msg.get(msg_type) or {}).get("caption") or "").strip()
+                        if isinstance(msg.get(msg_type), dict) and (msg.get(msg_type) or {}).get("caption")
+                        else UNSUPPORTED_MESSAGE_LABELS[msg_type],
+                        notice=TEXT_ONLY_REPLY if msg_type != "sticker" else None,
+                    )
+                    processed_results.append({"type": "unsupported_message", "client_phone": from_phone})
+                    continue
                 else:
+                    # Reacciones y avisos del sistema: no son un mensaje que responder.
                     continue
 
                 # Marcar como leído (✓✓) y mostrar indicador "escribiendo..." solo si corresponde responder.
@@ -1246,8 +1398,7 @@ def _process_meta_whatsapp_webhook(db: Session, payload: dict[str, Any]) -> dict
                             "user_id": musician_user.id,
                             "phone_number_id": phone_number_id,
                             "from_phone": from_phone,
-                            "client_name": contacts_map.get(from_phone) or "Cliente WhatsApp",
-                            "access_token": access_token,
+                            "client_name": client_name,
                         },
                         on_flush=_process_debounced_whatsapp_burst,
                         debounce_seconds=debounce_secs,
@@ -1273,41 +1424,35 @@ def _process_meta_whatsapp_webhook(db: Session, payload: dict[str, Any]) -> dict
                         audio_base64=audio_b64,
                         audio_mime_type=audio_mime,
                         client_phone=from_phone,
-                        client_name=contacts_map.get(from_phone) or "Cliente WhatsApp",
+                        client_name=client_name,
                     )
                 except AssistantQuotaExceeded:
                     # Sin cupo para transcribir: se pide al cliente que escriba (no cuesta modelo).
-                    if access_token:
-                        _send_whatsapp_cloud_message(
-                            phone_number_id=phone_number_id,
-                            access_token=access_token,
-                            to_phone=from_phone,
-                            text=AUDIO_UNAVAILABLE_REPLY,
-                        )
+                    _store_unattended_message(
+                        db,
+                        user=musician_user,
+                        channel=channel,
+                        from_phone=from_phone,
+                        client_name=client_name,
+                        text="🎤 Audio que no se pudo escuchar",
+                        media_type="audio",
+                        notice=AUDIO_UNAVAILABLE_REPLY,
+                    )
                     processed_results.append({"type": "audio_quota_exceeded", "client_phone": from_phone})
                     continue
                 except Exception:
                     # Un mensaje con error no debe tumbar el webhook: Meta lo reintentaría sin parar.
                     logger.exception("Falló el procesamiento de un mensaje de WhatsApp.")
                     db.rollback()
+                    _keep_failed_message(
+                        db, musician_user.id, from_phone, client_name, text_body or "🎤 Audio que no se pudo escuchar"
+                    )
                     continue
                 reply_text = turn_res.get("reply")
                 conversation_obj = turn_res["conversation"]
-                link_obj = turn_res.get("booking_link")
-                booking_link_url = turn_res.get("booking_link_url")
-                if not booking_link_url and link_obj is not None:
-                    frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
-                    booking_link_url = f"{frontend_base}/p/{link_obj.token}"
-                sent_ok: bool | None = None
-                if reply_text and access_token:
-                    sent_ok = dispatch_assistant_whatsapp_reply(
-                        phone_number_id=phone_number_id,
-                        access_token=access_token,
-                        to_phone=from_phone,
-                        reply_text=reply_text,
-                        booking_link_url=booking_link_url,
-                        whatsapp_actions=turn_res.get("whatsapp_actions"),
-                    )
+                sent_ok = _finish_whatsapp_turn(
+                    db, user=musician_user, channel=channel, turn_res=turn_res, from_phone=from_phone
+                )
                 # Sin contenido del mensaje ni teléfono del cliente: solo lo necesario para saber qué pasó.
                 logger.info(
                     "WhatsApp entrante procesado: phone_number_id=%s tipo=%s estado_conversacion=%s motivo=%s respuesta=%s "

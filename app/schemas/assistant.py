@@ -71,6 +71,8 @@ class MusicianAssistantConfigUpdate(BaseModel):
     coverage_center_lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
     coverage_center_lng: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
     coverage_rings: Optional[list[CoverageRingItem]] = Field(default=None, max_length=10)
+    # Versión sobre la que se editó (la `updated_at` que devolvió el servidor). Si otra pestaña guardó antes, se rechaza.
+    base_updated_at: Optional[datetime] = None
 
 
 class MusicianAssistantConfigOut(MusicianAssistantConfigUpdate):
@@ -83,6 +85,7 @@ class MusicianAssistantConfigOut(MusicianAssistantConfigUpdate):
     base_price_per_event: Optional[float] = None
     location_city: Optional[str] = None
     ai_engine_active: bool = True
+    updated_at: Optional[datetime] = None
 
 
 class WhatsAppChannelConnectRequest(BaseModel):
@@ -105,7 +108,6 @@ class WhatsAppChannelSettingsUpdate(BaseModel):
     is_active: Optional[bool] = None
     auto_pause_on_human_reply: Optional[bool] = None
     ignore_ensemble_members: Optional[bool] = None
-    ignore_personal_chats: Optional[bool] = None
     ignored_phones: Optional[list[str]] = None
     ignored_contact_labels: Optional[dict[str, str]] = None
 
@@ -119,7 +121,6 @@ class WhatsAppChannelOut(BaseModel):
     is_active: bool = True
     auto_pause_on_human_reply: bool = True
     ignore_ensemble_members: bool = False
-    ignore_personal_chats: bool = True
     ignored_phones: list[str] = Field(default_factory=list)
     ignored_contact_labels: dict[str, str] = Field(default_factory=dict)
     webhook_url: str
@@ -129,6 +130,10 @@ class WhatsAppChannelOut(BaseModel):
     embedded_signup_config_id: Optional[str] = None
     embedded_signup_available: bool = False
     connected_at: Optional[datetime] = None
+    # Último envío rechazado por Meta. `needs_reconnect`: el acceso venció o fue retirado y hay que reconectar.
+    needs_reconnect: bool = False
+    last_error_message: Optional[str] = None
+    last_error_at: Optional[datetime] = None
 
 
 class AssistantUsageOut(BaseModel):
@@ -203,6 +208,8 @@ class AssistantMessageItem(BaseModel):
     media_type: Literal["text", "audio"] = "text"
     created_at: str
     booking_link_token: Optional[str] = None
+    # "failed": WhatsApp no aceptó el envío y el cliente no lo recibió.
+    delivery: Optional[Literal["failed"]] = None
     # Cómo respondió el asistente (herramientas, fragmentos de conocimiento, vueltas). Opcional: la pantalla actual lo ignora.
     trace: Optional[dict] = None
 
@@ -212,6 +219,7 @@ class AssistantChatTurnOut(BaseModel):
     profile_id: Optional[UUID] = None
     profile_name: Optional[str] = None
     status: str
+    paused_until: Optional[datetime] = None
     escalation_reason: Optional[str] = None
     reply: Optional[str] = None
     extracted_data: dict[str, Any] = Field(default_factory=dict)
@@ -237,12 +245,19 @@ class AssistantConversationOut(BaseModel):
     extracted_data: dict[str, Any] = Field(default_factory=dict)
     messages: list[dict[str, Any]] = Field(default_factory=list)
     last_booking_link_token: Optional[str] = None
+    # El número está en la lista de bloqueados del músico: el asistente nunca le responde.
+    is_blocked: bool = False
+    # El último mensaje del cliente sigue sin respuesta.
+    unanswered: bool = False
+    # Hasta cuándo WhatsApp permite responderle (24 h desde su último mensaje). Null si no aplica.
+    reply_window_expires_at: Optional[datetime] = None
+    can_reply: bool = True
     last_message_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
 
 
 class AssistantConversationStatusUpdate(BaseModel):
-    status: Literal["bot_active", "paused_by_musician", "ignored_personal"]
+    status: Literal["bot_active", "paused_by_musician"]
 
 
 class AssistantManualReplyRequest(BaseModel):
@@ -269,6 +284,16 @@ class KnowledgeEntryOut(BaseModel):
     updated_at: Optional[datetime] = None
 
 
+class PendingClientOut(BaseModel):
+    """Chat que espera la respuesta a una duda."""
+
+    conversation_id: UUID
+    client_name: Optional[str] = None
+    channel: str
+    can_reply: bool = False
+    reply_window_expires_at: Optional[datetime] = None
+
+
 class PendingQuestionOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -278,11 +303,21 @@ class PendingQuestionOut(BaseModel):
     asked_count: int
     status: str
     conversation_id: Optional[UUID] = None
+    clients: list[PendingClientOut] = Field(default_factory=list)
     created_at: Optional[datetime] = None
 
 
 class PendingAnswerIn(BaseModel):
     answer: str = Field(..., min_length=3, max_length=2000)
+    # Además de enseñarla, se la envía por WhatsApp a los clientes que preguntaron.
+    reply_to_client: bool = False
+
+
+class PendingAnswerOut(KnowledgeEntryOut):
+    clients_sent: int = 0
+    clients_failed: int = 0
+    # Por qué algún cliente no recibió la respuesta (ventana de 24 h vencida, WhatsApp sin conectar, etc.).
+    client_notice: Optional[str] = None
 
 
 class ConfigVersionOut(BaseModel):

@@ -188,7 +188,7 @@ def test_assistant_reply_builder_and_token_encryption():
     assert decrypt_whatsapp_token(enc) == "EAAB-secret-meta-token"
 
 
-def test_personal_chat_filtering():
+def test_solo_se_ignora_a_los_bloqueados_y_a_integrantes_si_el_musico_lo_pide():
     class DummyQuery:
         def filter(self, *args, **kwargs):
             return self
@@ -201,45 +201,19 @@ def test_personal_chat_filtering():
             return DummyQuery()
 
     user = SimpleNamespace(id="00000000-0000-0000-0000-000000000002")
-    channel = SimpleNamespace(
-        ignored_phones=["999000111"],
-        ignore_ensemble_members=True,
-        ignore_personal_chats=True,
-    )
 
-    # 1. Integrante de la agrupación -> ignorado
-    ignore_member, reason_member = should_ignore_incoming_message(
-        DummyDB(),
-        user=user,
-        channel=channel,
-        client_phone="+51 911 222 333",
-        message_text="Hola maestro a qué hora ensayamos",
-        is_new_conversation=True,
-    )
-    assert ignore_member is True
-    assert "Juan Trompeta" in (reason_member or "")
+    def ignored(phone, text, *, ensemble):
+        channel = SimpleNamespace(ignored_phones=["999000111"], ignore_ensemble_members=ensemble, ignore_personal_chats=True)
+        return should_ignore_incoming_message(
+            DummyDB(), user=user, channel=channel, client_phone=phone, message_text=text, is_new_conversation=True
+        )
 
-    # 2. Chat familiar/personal -> ignorado
-    ignore_family, _ = should_ignore_incoming_message(
-        DummyDB(),
-        user=user,
-        channel=channel,
-        client_phone="955444333",
-        message_text="Amor ya llegué a casa, vamos a almorzar con mamá",
-        is_new_conversation=True,
-    )
-    assert ignore_family is True
-
-    # 3. Cliente real pidiendo cotización -> NO ignorado
-    ignore_client, _ = should_ignore_incoming_message(
-        DummyDB(),
-        user=user,
-        channel=channel,
-        client_phone="955444333",
-        message_text="Buenas noches, cuánto cobran por una serenata de cumpleaños para mi mamá este sábado",
-        is_new_conversation=True,
-    )
-    assert ignore_client is False
+    assert ignored("+51 999 000 111", "¿Cuánto cobran?", ensemble=False)[0] is True
+    assert ignored("+51 911 222 333", "Hola maestro", ensemble=False)[0] is False
+    member, reason = ignored("+51 911 222 333", "Hola maestro", ensemble=True)
+    assert member is True and "Juan Trompeta" in reason
+    # Ya no hay filtro por palabras: un mensaje que parece personal también se atiende.
+    assert ignored("955444333", "Amor ya llegué a casa, vamos a almorzar con mamá", ensemble=True)[0] is False
 
 
 def test_prefilled_booking_link_schemas():

@@ -19,6 +19,7 @@ from app.services.contract_pdf import (
     compute_contract_body_sha256,
     render_contract_pdf_bytes,
 )
+from app.services.booking_reschedule import date_change_certificate_lines
 from app.services.uploads import read_upload_bytes
 
 router = APIRouter(prefix="/contracts", tags=["Contracts"])
@@ -251,6 +252,7 @@ def render_booking_contract_pdf_response(
                 musician_signature_url=musician_signature_url,
                 signed_at=contract.contractor_sign_timestamp,
                 sign_ip=contract.contractor_sign_ip,
+                addendum_lines=date_change_certificate_lines(booking),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
