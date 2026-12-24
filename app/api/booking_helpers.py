@@ -192,7 +192,7 @@ def get_contractor_profile_or_400(
     if user.role != UserRole.contractor:
         raise HTTPException(
             status_code=403,
-            detail="Solo los contratistas pueden realizar esta acción",
+            detail="Solo los clientes pueden realizar esta acción",
         )
     contractor = get_contractor_profile(db, user)
     if not contractor:
@@ -206,7 +206,7 @@ def get_contractor_profile_or_400(
     if require_verified and (contractor.status != ProfileStatus.published or not user.is_verified):
         raise HTTPException(
             status_code=403,
-            detail="Tu perfil de contratista debe estar verificado para esta acción",
+            detail="Tu perfil de cliente debe estar verificado para esta acción",
         )
     return contractor
 

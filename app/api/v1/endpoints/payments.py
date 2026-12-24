@@ -51,6 +51,7 @@ from app.services.payment_evidence import (
 from app.services import mercadopago_service
 from app.services.musician_payouts import payout_destination
 from app.services.musician_profiles import resolve_active_profile
+from app.services.payment_guard import is_live_in_flight_direct, settle_uncertain_charge
 from app.services.settlement import musician_released_amount
 from app.services.uploads import assert_private_upload_owned
 
@@ -195,7 +196,7 @@ def compute_musician_earnings(
     if require_verified and not current_user.is_verified:
         raise HTTPException(403, "Tu perfil de músico debe estar verificado para esta acción")
 
-    from app.models.booking_complaint import BookingComplaint
+    from app.models.booking_complaint import BookingComplaint, BookingComplaintStatus
     from app.services.platform_payment import musician_portion_of_paid
     from app.services.settlement import (
         effective_booking_statuses,
@@ -244,6 +245,12 @@ def compute_musician_earnings(
         b.id: refund_in_review_amount(b, b.cancellation_refund_amount or 0) for b in bookings
     }
     total_refund_in_review = Decimal("0.00")
+    # Reclamos repartidos: esa parte se devolvió al cliente y nunca llegó al músico.
+    complaint_refund_left = {
+        c.booking_id: Decimal(str(c.admin_contractor_refund or 0))
+        for c in complaints
+        if c.status == BookingComplaintStatus.settled
+    }
 
     total_quoted = Decimal("0.00")
     bookings_active = 0
@@ -316,6 +323,11 @@ def compute_musician_earnings(
             if is_refund_row
             else musician_portion_of_paid(booking, Decimal(str(payment.amount or 0)))
         )
+        if not is_refund_row and payment.status == PaymentStatus.released:
+            returned = min(complaint_refund_left.get(booking.id, Decimal("0.00")), amount_dec)
+            if returned > 0:
+                complaint_refund_left[booking.id] -= returned
+                amount_dec -= returned
         amount = float(amount_dec)
         refund_in_review = Decimal("0.00")
         meta_dict = payment.gateway_metadata if isinstance(payment.gateway_metadata, dict) else {}
@@ -512,12 +524,12 @@ def get_contractor_operations(
     """Unified contractor feed: pendientes, dinero, disputas y reembolsos."""
     if current_user.role != UserRole.contractor:
         raise HTTPException(
-            403, "Solo los contratistas pueden ver sus operaciones"
+            403, "Solo los clientes pueden ver sus operaciones"
         )
 
     contractor = get_contractor_profile(db, current_user)
     if not contractor:
-        raise HTTPException(400, "Debes tener un perfil de contratista creado")
+        raise HTTPException(400, "Debes tener un perfil de cliente creado")
 
     return build_contractor_operations(db, contractor.id)
 
@@ -529,11 +541,11 @@ def get_contractor_expenses(
 ):
     """Legacy read-model; prefer /contractor/operations."""
     if current_user.role != UserRole.contractor:
-        raise HTTPException(403, "Solo los contratistas pueden ver sus egresos")
+        raise HTTPException(403, "Solo los clientes pueden ver sus egresos")
 
     contractor = get_contractor_profile(db, current_user)
     if not contractor:
-        raise HTTPException(400, "Debes tener un perfil de contratista creado")
+        raise HTTPException(400, "Debes tener un perfil de cliente creado")
 
     ops = build_contractor_operations(db, contractor.id)
     payment_items: list[ContractorExpensesItem] = []
@@ -688,26 +700,22 @@ PAYABLE_STATUSES = {
 }
 
 
-IN_FLIGHT_DIRECT_TTL_MINUTES = 10
-
-
-def _is_live_in_flight_direct(payment: Payment) -> bool:
-    """Un cobro directo sin respuesta de Mercado Pago deja de bloquear la reserva a los 10 minutos.
-
-    Si la instancia cae entre guardar la fila y recibir la respuesta no llega ningún webhook; sin
-    vencimiento la reserva quedaría bloqueada para siempre. Si el pago sí llegó a aprobarse, el webhook
-    lo concilia después (y un duplicado queda marcado para reembolso manual).
-    """
-    meta = payment.gateway_metadata
-    if not (isinstance(meta, dict) and meta.get("in_flight_direct")):
-        return False
-    created = payment.created_at
-    if created is None:
-        return True
-    if created.tzinfo is not None:
-        created = created.astimezone(timezone.utc).replace(tzinfo=None)
-    age = datetime.utcnow() - created
-    return age.total_seconds() < IN_FLIGHT_DIRECT_TTL_MINUTES * 60
+def _lock_booking_to_charge(db: Session, booking_id, current_user: User) -> Booking:
+    """Bloquea la reserva para cobrar. Si un intento anterior quedó sin respuesta, primero lo aclara."""
+    booking = db.get(Booking, booking_id, with_for_update=True)
+    if not booking:
+        raise HTTPException(404, detail="Reserva no encontrada")
+    assert_booking_contractor_owner(db, booking, current_user)
+    still_unknown = settle_uncertain_charge(db, booking)
+    booking = db.get(Booking, booking_id, with_for_update=True, populate_existing=True)
+    if still_unknown:
+        raise HTTPException(
+            409,
+            detail="Hay un pago en proceso de tu intento anterior. Lo estamos verificando: no vuelvas a pagar todavía.",
+        )
+    if booking.status == BookingStatus.payment_retained:
+        raise HTTPException(409, detail="Tu pago en proceso ya se confirmó. No necesitas pagar otra vez.")
+    return booking
 
 
 def _server_amount(db: Session, booking: Booking, payment_type: str, client_amount) -> float:
@@ -774,10 +782,7 @@ def create_mercadopago_preference(
     Si se incluye signature_image_url, valida y registra la firma del contrato.
     """
     booking_id = parse_uuid(payload.booking_id, "booking_id")
-    booking = db.get(Booking, booking_id, with_for_update=True)
-    if not booking:
-        raise HTTPException(404, detail="Reserva no encontrada")
-    assert_booking_contractor_owner(db, booking, current_user)
+    booking = _lock_booking_to_charge(db, booking_id, current_user)
     if getattr(booking, "payment_mode", "platform") == "direct":
         raise HTTPException(
             400,
@@ -811,7 +816,7 @@ def create_mercadopago_preference(
             if not (isinstance(p.gateway_metadata, dict) and p.gateway_metadata.get("needs_refund"))
             and (
                 p.gateway_payment_id is not None
-                or _is_live_in_flight_direct(p)
+                or is_live_in_flight_direct(p)
             )
         ),
         None,
@@ -959,10 +964,7 @@ def process_mercadopago_direct_payment(
     de modo que no se mantiene FOR UPDATE durante la llamada HTTP externa.
     """
     booking_id = parse_uuid(payload.booking_id, "booking_id")
-    booking = db.get(Booking, booking_id, with_for_update=True)
-    if not booking:
-        raise HTTPException(404, detail="Reserva no encontrada")
-    assert_booking_contractor_owner(db, booking, current_user)
+    booking = _lock_booking_to_charge(db, booking_id, current_user)
     if getattr(booking, "payment_mode", "platform") == "direct":
         raise HTTPException(
             400,
@@ -996,7 +998,7 @@ def process_mercadopago_direct_payment(
             if not (isinstance(p.gateway_metadata, dict) and p.gateway_metadata.get("needs_refund"))
             and (
                 p.gateway_payment_id is not None
-                or _is_live_in_flight_direct(p)
+                or is_live_in_flight_direct(p)
             )
         ),
         None,
@@ -1088,6 +1090,8 @@ def process_mercadopago_direct_payment(
     )
     in_flight_meta = {
         "in_flight_direct": True,
+        "in_flight_at": datetime.utcnow().isoformat(),
+        "charge_uncertain": False,
         "booking_id": str(booking.id),
         "payment_method": payload.payment_method_id,
     }
@@ -1312,13 +1316,16 @@ def check_mercadopago_payment_status(
     recent_payment: Payment | None = None
     # Un cobro que aún espera a Mercado Pago manda sobre un intento anterior ya rechazado.
     charge_in_flight = not effective_payment_id and any(
-        _is_live_in_flight_direct(row)
+        is_live_in_flight_direct(row)
         for row in db.query(Payment).filter(
             Payment.booking_id == booking.id,
             Payment.status == PaymentStatus.initiated,
             Payment.gateway_payment_id.is_(None),
         )
     )
+    if not charge_in_flight and not effective_payment_id:
+        charge_in_flight = settle_uncertain_charge(db, booking)
+        db.refresh(booking)
     if charge_in_flight:
         return MercadoPagoPaymentCheckResponse(
             status="pending",

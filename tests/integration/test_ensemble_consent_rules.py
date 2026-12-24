@@ -58,7 +58,7 @@ def _musician(db: Session) -> tuple[User, MusicianProfile]:
 def _contractor(db: Session) -> User:
     user = User(
         email=f"c_{uuid.uuid4().hex[:8]}@test.com",
-        fullname="Contratante",
+        fullname="Cliente",
         role=UserRole.contractor,
         is_active=True,
         is_verified=True,

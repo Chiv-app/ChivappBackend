@@ -30,6 +30,8 @@ class User(Base):
     profile_picture_url = Column(String, nullable=True)
     is_verified = Column(Boolean, default=False)
     is_active = Column(Boolean, default=True, nullable=False)
+    # Un administrador retiró el acceso: completar o publicar un perfil no lo devuelve.
+    access_revoked_at = Column(UTCDateTime, nullable=True)
 
     email_verified_at = Column(UTCDateTime, nullable=True)
     email_verification_token = Column(String, nullable=True, unique=True, index=True)
@@ -59,6 +61,11 @@ class User(Base):
     token_version = Column(Integer, nullable=False, default=0, server_default="0")
     
     google_calendar_refresh_token = Column(String, nullable=True)
+
+    def enable_account(self) -> None:
+        """Habilita la cuenta para operar, salvo que un administrador le haya retirado el acceso."""
+        if self.access_revoked_at is None:
+            self.is_verified = True
 
     # Todos los perfiles artísticos de la persona (hasta el límite), el principal primero.
     musician_profiles = relationship(

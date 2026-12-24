@@ -171,7 +171,7 @@ def test_bug5_02_admin_approve_contractor_incomplete_and_complete(client, db_ses
     assert contractor_user.is_verified is False
 
     # 2. Completar campo obligatorio (nombre completo)
-    contractor_user.fullname = "Lucía Contratista"
+    contractor_user.fullname = "Lucía Cliente"
     c_profile.city = "Lima"
     db_session.commit()
 

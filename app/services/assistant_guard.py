@@ -3,7 +3,7 @@
 El modelo redacta, pero lo que debe ser exacto sale del código: precios, enlaces y condiciones. Antes de enviar una
 respuesta se comprueba que:
 
-- todo monto en soles («S/ 450.00») aparezca en lo que devolvieron las herramientas en este turno o sea un precio
+- todo monto en soles («S/ 450.00», «450 soles») aparezca en lo que devolvieron las herramientas en este turno o sea un precio
   configurado por el músico;
 - todo enlace sea uno que generó el sistema (el de pago de esta conversación o uno que vino de las herramientas).
 
@@ -18,7 +18,9 @@ import re
 from datetime import date, timedelta
 from typing import Any, Iterable
 
-_AMOUNT = re.compile(r"S/\.?\s*(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)", re.IGNORECASE)
+_NUMBER = r"(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)"
+# «S/ 450», «PEN 450», «450 soles», «450 PEN»
+_AMOUNT = re.compile(rf"(?:\bS/\.?|\bPEN)\s*{_NUMBER}|(?<![\d.,]){_NUMBER}\s*(?:nuevos\s+)?(?:soles|sol|PEN)\b", re.IGNORECASE)
 _URL = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
 
 
@@ -42,7 +44,7 @@ def _to_number(raw: str) -> float | None:
 def amounts_in(text: str) -> list[float]:
     found: list[float] = []
     for match in _AMOUNT.finditer(text or ""):
-        number = _to_number(match.group(1))
+        number = _to_number(match.group(1) or match.group(2))
         if number is not None:
             found.append(number)
     return found

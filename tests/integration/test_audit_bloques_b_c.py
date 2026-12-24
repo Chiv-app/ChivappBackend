@@ -36,7 +36,7 @@ def _setup_users(db):
     )
     contractor_user = User(
         email="contractor_bc@test.com",
-        fullname="Contratista BC",
+        fullname="Cliente BC",
         phone="999888777",
         role=UserRole.contractor,
         is_active=True,
@@ -259,7 +259,7 @@ def test_bug_10_booking_overlap_rejected(client, db_session):
         },
     )
     assert res.status_code == 400, res.text
-    assert "reserva activa" in res.json()["detail"].lower()
+    assert "ya tiene una reserva" in res.json()["detail"].lower()
 
 
 def test_bug_12_quote_booking_refreshes_unsigned_contract(client, db_session):

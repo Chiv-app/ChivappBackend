@@ -118,3 +118,9 @@ def test_profile_chunks_include_public_profile_slug_and_yape_policy():
     chunks = profile_chunks(profile, config)
     assert any("mariachi-america-ayacucho" in c.content for c in chunks)
     assert "Yape" in policy_chunk().content
+
+
+def test_amounts_written_without_the_symbol_are_also_checked():
+    assert guard.amounts_in("Son 450 soles, o PEN 1,200.50, no 2 horas") == [450.0, 1200.5]
+    assert guard.check_reply("Te lo dejo en 300 soles", tool_results=[{"total": 450.0}])
+    assert guard.check_reply("Son 450 soles", tool_results=[{"total": 450.0}]) == []

@@ -14,6 +14,8 @@ class RegisterRequest(BaseModel):
     username: str | None = Field(default=None, max_length=64)
     phone: str | None = Field(default=None, max_length=30)
     accepted_terms: bool = False
+    # Código enviado al correo cuando ese correo ya tiene reservas de invitado.
+    otp: str | None = Field(default=None, max_length=12)
 
 
 class SwitchOnboardingRoleRequest(BaseModel):

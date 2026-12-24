@@ -1,5 +1,6 @@
 from sqlalchemy.orm import Session
 
+from app.db.insert_once import insert_once
 from app.db.session import SessionLocal
 from app.models.contractor_profile import ContractorProfile
 from app.models.musician_profile import AvailabilityType, MusicianProfile
@@ -24,26 +25,21 @@ def get_or_create_musician_profile(db: Session, user: User) -> MusicianProfile:
         status=ProfileStatus.draft,
         availability_type=AvailabilityType.both,
     )
-    db.add(profile)
+    profile = insert_once(db, profile, lambda: resolve_active_profile(db, user))
     db.commit()
     db.refresh(profile)
     return profile
 
 
 def get_or_create_contractor_profile(db: Session, user: User) -> ContractorProfile:
-    profile = (
-        db.query(ContractorProfile)
-        .filter(ContractorProfile.user_id == user.id)
-        .first()
-    )
+    def find() -> ContractorProfile | None:
+        return db.query(ContractorProfile).filter(ContractorProfile.user_id == user.id).first()
+
+    profile = find()
     if profile:
         return profile
 
-    profile = ContractorProfile(
-        user_id=user.id,
-        status=ProfileStatus.draft,
-    )
-    db.add(profile)
+    profile = insert_once(db, ContractorProfile(user_id=user.id, status=ProfileStatus.draft), find)
     db.commit()
     db.refresh(profile)
     return profile
@@ -118,7 +114,7 @@ def auto_verify_contractor_profile_if_complete(db: Session, profile: ContractorP
         profile.published_at = profile.published_at or now
         profile.rejection_reason = None
         if user is not None:
-            user.is_verified = True
+            user.enable_account()
             if was_never_published and profile.id is not None:
                 from app.services.booking_notifications import notify_profile_approved
 

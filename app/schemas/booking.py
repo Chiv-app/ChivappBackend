@@ -334,6 +334,8 @@ class BookingRescheduleCheckOut(BaseModel):
     end_time: time | None = None
     # Solo para el artista: tiene algo en su Google Calendar a esa hora (avisa, no impide).
     google_busy: bool = False
+    # Solo para el artista: está fuera de su horario publicado (avisa, no impide).
+    outside_hours: bool = False
 
 
 class BookingDateChangeOut(BaseModel):
@@ -399,7 +401,7 @@ class BookingFinalReviewCreate(BaseModel):
         if not cleaned:
             return None
         if len(cleaned) > 500 or ".." in cleaned or not cleaned.startswith("/uploads/private/"):
-            raise ValueError("Las evidencias de queja deben subirse como archivos privados (/uploads/private/)")
+            raise ValueError("Las evidencias de reclamo deben subirse como archivos privados (/uploads/private/)")
         return cleaned
 
     @model_validator(mode="after")
@@ -408,7 +410,7 @@ class BookingFinalReviewCreate(BaseModel):
         if reason:
             if len(reason) < 10:
                 raise ValueError(
-                    "La queja requiere al menos 10 caracteres."
+                    "El reclamo requiere al menos 10 caracteres."
                 )
             return self
 

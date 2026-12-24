@@ -28,6 +28,12 @@ from app.models.profile_status import ProfileStatus
 from app.models.contractor_profile import ContractorProfile
 from app.models.booking import Booking, BookingStatus, BookingReview
 from app.models.musician_media import MusicianMedia, MediaType
+from app.services.payment_guard import (
+    CHARGE_IN_PROGRESS_MESSAGE,
+    charge_in_progress,
+    owner_can_be_replaced,
+    settle_uncertain_charge,
+)
 from app.services.platform_payment import get_or_create_platform_payment_settings, compute_platform_fee_amount, compute_contractor_payable_total
 from app.schemas.booking_link import (
     BookingLinkCreate,
@@ -64,7 +70,7 @@ def _assert_musician_eligible_for_link(musician: MusicianProfile | None, *, for_
         raise HTTPException(
             status_code=403 if for_owner else 404,
             detail=(
-                "Tu cuenta de músico debe estar activa y verificada para usar links de pago."
+                "Tu cuenta de músico debe estar activa y verificada para usar enlaces de pago."
                 if for_owner
                 else "El músico no está disponible para reservas."
             ),
@@ -73,7 +79,7 @@ def _assert_musician_eligible_for_link(musician: MusicianProfile | None, *, for_
         raise HTTPException(
             status_code=403 if for_owner else 404,
             detail=(
-                "Tu perfil de músico debe estar publicado para crear links de pago."
+                "Tu perfil de músico debe estar publicado para crear enlaces de pago."
                 if for_owner
                 else "El músico no está disponible para reservas."
             ),
@@ -91,7 +97,7 @@ def create_booking_link(
     Musician creates a smart payment link (contrata rápida).
     """
     if current_user.role != UserRole.musician:
-        raise HTTPException(status_code=403, detail="Sólo los músicos pueden crear links de pago.")
+        raise HTTPException(status_code=403, detail="Sólo los músicos pueden crear enlaces de pago.")
         
     musician_profile = resolve_active_profile(db, current_user)
     _assert_musician_eligible_for_link(musician_profile, for_owner=True)
@@ -202,7 +208,7 @@ def get_my_booking_links(
     List all smart payment links created by the current musician.
     """
     if current_user.role != UserRole.musician:
-        raise HTTPException(status_code=403, detail="Sólo los músicos pueden ver sus links de pago.")
+        raise HTTPException(status_code=403, detail="Sólo los músicos pueden ver sus enlaces de pago.")
         
     links = db.query(BookingLink).filter(
         BookingLink.musician.has(user_id=current_user.id)
@@ -223,7 +229,7 @@ def get_booking_link(
     """
     link = db.query(BookingLink).filter(BookingLink.token == token).first()
     if not link:
-        raise HTTPException(status_code=404, detail="Link de pago no encontrado.")
+        raise HTTPException(status_code=404, detail="Enlace de pago no encontrado.")
 
     _assert_musician_eligible_for_link(link.musician, for_owner=False)
         
@@ -252,11 +258,11 @@ def get_booking_link(
             effective_status = BookingLinkStatus.active
 
     if effective_status == BookingLinkStatus.expired:
-        raise HTTPException(status_code=400, detail="Este link de pago ha expirado.")
+        raise HTTPException(status_code=400, detail="Este enlace de pago ha expirado.")
     elif effective_status == BookingLinkStatus.completed:
-        raise HTTPException(status_code=400, detail="Este link de pago ya ha sido completado.")
+        raise HTTPException(status_code=400, detail="Este enlace de pago ya ha sido completado.")
     elif effective_status != BookingLinkStatus.active:
-        raise HTTPException(status_code=400, detail=f"Este link de pago ya no está activo ({effective_status.value}).")
+        raise HTTPException(status_code=400, detail=f"Este enlace de pago ya no está activo ({effective_status.value}).")
         
     # Extraer multimedia del músico (fotos y videos) desde MusicianMedia
     media_records = (
@@ -460,12 +466,12 @@ def update_booking_link_progress(
     """
     link = db.query(BookingLink).filter(BookingLink.token == token).first()
     if not link:
-        raise HTTPException(status_code=404, detail="Link de pago no encontrado.")
+        raise HTTPException(status_code=404, detail="Enlace de pago no encontrado.")
 
     now = datetime.utcnow()
     expire_stale_booking_links(db, [link], commit=True)
     if link.status == BookingLinkStatus.expired:
-        raise HTTPException(status_code=400, detail="Este link de pago ha expirado.")
+        raise HTTPException(status_code=400, detail="Este enlace de pago ha expirado.")
 
     if payload.record_open:
         link.open_count = int(link.open_count or 0) + 1
@@ -539,13 +545,13 @@ def check_identity(
 ):
     link = db.query(BookingLink).filter(BookingLink.token == token).first()
     if not link:
-        raise HTTPException(status_code=404, detail="Link no encontrado.")
+        raise HTTPException(status_code=404, detail="Enlace no encontrado.")
     _assert_musician_eligible_for_link(link.musician, for_owner=False)
     expire_stale_booking_links(db, [link], commit=True)
     if link.status == BookingLinkStatus.expired:
-        raise HTTPException(status_code=400, detail="Este link de pago ha expirado.")
+        raise HTTPException(status_code=400, detail="Este enlace de pago ha expirado.")
     if link.status != BookingLinkStatus.active:
-        raise HTTPException(status_code=400, detail="Este link de pago ya no está activo.")
+        raise HTTPException(status_code=400, detail="Este enlace de pago ya no está activo.")
 
     email = payload.email.lower().strip()
     
@@ -583,13 +589,13 @@ def send_identity_otp(
 ):
     link = db.query(BookingLink).filter(BookingLink.token == token).first()
     if not link:
-        raise HTTPException(status_code=404, detail="Link no encontrado.")
+        raise HTTPException(status_code=404, detail="Enlace no encontrado.")
     _assert_musician_eligible_for_link(link.musician, for_owner=False)
     expire_stale_booking_links(db, [link], commit=True)
     if link.status == BookingLinkStatus.expired:
-        raise HTTPException(status_code=400, detail="Este link de pago ha expirado.")
+        raise HTTPException(status_code=400, detail="Este enlace de pago ha expirado.")
     if link.status != BookingLinkStatus.active:
-        raise HTTPException(status_code=400, detail="Este link de pago ya no está activo.")
+        raise HTTPException(status_code=400, detail="Este enlace de pago ya no está activo.")
         
     email = payload.email.lower().strip()
     user = db.query(User).filter(func.lower(User.email) == email).first()
@@ -632,6 +638,10 @@ def checkout_booking_link(
     Client submits the accordion form (Event + Info).
     This creates a real Booking and initiates payment.
     """
+    # Primero la reserva y luego el enlace, en el mismo orden que la confirmación del pago.
+    linked = db.query(BookingLink.booking_id).filter(BookingLink.token == token).first()
+    if linked and linked[0]:
+        db.get(Booking, linked[0], with_for_update=True)
     link = (
         db.query(BookingLink)
         .filter(BookingLink.token == token)
@@ -639,7 +649,7 @@ def checkout_booking_link(
         .first()
     )
     if not link:
-        raise HTTPException(status_code=404, detail="Link de pago no encontrado.")
+        raise HTTPException(status_code=404, detail="Enlace de pago no encontrado.")
 
     _assert_musician_eligible_for_link(link.musician, for_owner=False)
         
@@ -670,17 +680,17 @@ def checkout_booking_link(
             db.flush()
             
     if link.status == BookingLinkStatus.expired:
-        raise HTTPException(status_code=400, detail="Este link de pago ha expirado.")
+        raise HTTPException(status_code=400, detail="Este enlace de pago ha expirado.")
     elif link.status == BookingLinkStatus.completed:
-        raise HTTPException(status_code=400, detail="Este link de pago ya ha sido completado.")
+        raise HTTPException(status_code=400, detail="Este enlace de pago ya ha sido completado.")
     elif link.status != BookingLinkStatus.active:
-        raise HTTPException(status_code=400, detail="Este link de pago ya no está activo.")
+        raise HTTPException(status_code=400, detail="Este enlace de pago ya no está activo.")
 
     email = payload.email.lower().strip()
     if link.client_email and link.client_email.strip().lower() != email:
         raise HTTPException(
             status_code=403,
-            detail="Este link de pago fue emitido exclusivamente para otro correo electrónico.",
+            detail="Este enlace de pago fue emitido exclusivamente para otro correo electrónico.",
         )
     is_direct_mode = (link.draft_data or {}).get("payment_mode") == "direct"
     direct_advance_amount = (link.draft_data or {}).get("advance_amount")
@@ -696,12 +706,12 @@ def checkout_booking_link(
         if link.event_date and payload.event_date != link.event_date:
             raise HTTPException(
                 status_code=400,
-                detail="La fecha del evento no coincide con la fijada en el link de pago.",
+                detail="La fecha del evento no coincide con la fijada en el enlace de pago.",
             )
         if link.start_time and payload.start_time != link.start_time:
             raise HTTPException(
                 status_code=400,
-                detail="La hora de inicio no coincide con la fijada en el link de pago.",
+                detail="La hora de inicio no coincide con la fijada en el enlace de pago.",
             )
 
     effective_date = payload.event_date if is_editable_prefill else (link.event_date or payload.event_date)
@@ -781,7 +791,7 @@ def checkout_booking_link(
         if user.role != UserRole.contractor:
             raise HTTPException(
                 status_code=403,
-                detail="Este correo pertenece a una cuenta que no es de contratista.",
+                detail="Este correo pertenece a una cuenta que no es de cliente.",
             )
 
         is_authenticated_same_user = bool(session_user and session_user.id == user.id)
@@ -853,37 +863,23 @@ def checkout_booking_link(
             if existing_profile and existing_profile.user_id
             else None
         )
-        existing_email = (
-            (existing_user.email or "").strip().lower() if existing_user else ""
-        )
-        is_placeholder_owner = (
-            existing_user is None
-            or not existing_email
-            or existing_email.endswith("@guest.local")
-            or existing_email.endswith("@guest.chivapp.local")
-            or existing_email.endswith("@walkin.chivapp.local")
-            or (
-                existing_user.password_hash is None
-                and existing_user.email_verified_at is None
-                and not existing_user.is_verified
-            )
-        )
+        owner_is_replaceable = owner_can_be_replaced(db, existing_booking, existing_user)
         can_reuse_direct = (
             is_direct_mode
             and existing_booking.status == BookingStatus.payment_retained
             and (
                 existing_booking.contractor_id == contractor.id
-                or is_placeholder_owner
+                or owner_is_replaceable
             )
         )
         if booking_is_unpaid or can_reuse_direct:
             if (
                 existing_booking.contractor_id != contractor.id
-                and not is_placeholder_owner
+                and not owner_is_replaceable
             ):
                 raise HTTPException(
                     status_code=409,
-                    detail="Este link de pago ya está siendo procesado por otro cliente.",
+                    detail="Otra persona ya está usando este enlace para pagar. Pídele al músico un enlace nuevo.",
                 )
             reuse_existing = True
         elif existing_booking.status != BookingStatus.cancelled:
@@ -906,6 +902,8 @@ def checkout_booking_link(
         effective_start,
         end_time=effective_end,
         exclude_booking_id=existing_booking.id if reuse_existing else None,
+        # Si la fecha y hora las puso el músico en el enlace, ya dijo que puede.
+        respect_published_hours=(effective_date, effective_start) != (link.event_date, link.start_time),
     )
 
     from decimal import Decimal
@@ -1198,18 +1196,22 @@ def switch_booking_link_mode(
     """
     link = db.query(BookingLink).filter(BookingLink.token == token).first()
     if not link:
-        raise HTTPException(status_code=404, detail="Link de pago no encontrado.")
+        raise HTTPException(status_code=404, detail="Enlace de pago no encontrado.")
     if link.musician.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="No autorizado.")
     if link.status == BookingLinkStatus.completed:
-        raise HTTPException(status_code=400, detail="Este link ya fue completado.")
+        raise HTTPException(status_code=400, detail="Este enlace ya fue completado.")
 
     existing_booking = db.get(Booking, link.booking_id) if link.booking_id else None
     if existing_booking:
+        settle_uncertain_charge(db, existing_booking)
+        existing_booking = db.get(
+            Booking, link.booking_id, with_for_update=True, populate_existing=True
+        )
         if existing_booking.status == BookingStatus.cancelled:
             raise HTTPException(
                 status_code=400,
-                detail="No se puede cambiar la modalidad de un link cuya reserva fue cancelada.",
+                detail="No se puede cambiar la modalidad de un enlace cuya reserva fue cancelada.",
             )
         if existing_booking.status not in (
             BookingStatus.accepted,
@@ -1220,6 +1222,10 @@ def switch_booking_link_mode(
                 status_code=400,
                 detail="Solo puedes cambiar la modalidad antes de que la reserva sea pagada o confirmada.",
             )
+        if existing_booking.payment_mode != payload.payment_mode and charge_in_progress(
+            db, existing_booking
+        ):
+            raise HTTPException(status_code=409, detail=CHARGE_IN_PROGRESS_MESSAGE)
         from decimal import Decimal
         from app.services.platform_payment import sync_booking_platform_fee
 
@@ -1259,7 +1265,7 @@ def reset_link_expiration(
     """
     link = db.query(BookingLink).filter(BookingLink.token == token).first()
     if not link:
-        raise HTTPException(status_code=404, detail="Link de pago no encontrado.")
+        raise HTTPException(status_code=404, detail="Enlace de pago no encontrado.")
         
     if link.musician.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="No autorizado.")
@@ -1272,7 +1278,7 @@ def reset_link_expiration(
             BookingStatus.contract_pending,
             BookingStatus.contract_signed,
         ):
-            raise HTTPException(status_code=400, detail="El link ya fue completado.")
+            raise HTTPException(status_code=400, detail="El enlace ya fue completado.")
 
     if existing_booking and existing_booking.status == BookingStatus.cancelled:
         link.booking_id = None

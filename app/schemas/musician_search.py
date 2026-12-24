@@ -1,6 +1,6 @@
 from datetime import date, time
 from pydantic import BaseModel, Field
-from typing import Annotated, List
+from typing import Annotated, List, Literal
 
 from app.services.profile_details import EventType, GroupSize, ProfileType
 
@@ -21,6 +21,7 @@ class MusicianSearchFilters(BaseModel):
     group_sizes: List[GroupSize] | None = Field(default=None, max_length=5)
     # El músico debe animar todos los tipos de evento elegidos.
     event_types: List[EventType] | None = Field(default=None, max_length=9)
+    sort_by: Literal["recommended", "price_asc", "price_desc", "rating_desc"] = "recommended"
     skip: int = 0
     limit: int = 20
 
@@ -34,6 +35,8 @@ class MusicianSearchResult(BaseModel):
     genres: list[str] | None
     instruments: list[str] | None
     price_per_event: float | None
+    price_per_hour: float | None = None
+    availability_type: str | None = None
     rating_avg: float | None
     rating_count: int | None
     main_image_url: str | None = None

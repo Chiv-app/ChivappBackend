@@ -260,6 +260,13 @@ def find_password_setup_member(db: Session, token: str) -> EnsembleMember:
             db.flush()
     if not member.member_user_id:
         raise HTTPException(400, "La invitación no está vinculada a una cuenta")
+    invited = db.get(User, member.member_user_id)
+    if invited is not None and invited.role != UserRole.musician:
+        raise HTTPException(
+            409,
+            "Este correo ya se usa con otro tipo de cuenta y no puede ser integrante. "
+            "Pide al líder que te invite con otro correo.",
+        )
     return member
 
 

@@ -163,6 +163,8 @@ class AdminSettlementOut(BaseModel):
     price_agreed: float | None = None
     retained_total: float
     released_total: float
+    # Pago directo entre cliente y músico: Chivapp no tiene dinero que repartir.
+    is_direct: bool = False
     retained_gross: float = 0
     released_gross: float = 0
     platform_fee_on_retained: float = 0

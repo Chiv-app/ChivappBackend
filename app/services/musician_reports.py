@@ -38,7 +38,7 @@ BOOKING_STATUS_LABELS = {
     BookingStatus.payment_retained.value: "Confirmada",
     BookingStatus.change_pending.value: "Cambio pendiente",
     BookingStatus.in_progress.value: "En evento",
-    BookingStatus.payment_released.value: "Pagado al artista",
+    BookingStatus.payment_released.value: "Pagado al músico",
     BookingStatus.completed.value: "Finalizada",
     BookingStatus.cancelled.value: "Cancelada",
 }
@@ -133,7 +133,10 @@ def build_musician_reports(
             status_enum = BookingStatus(status)
         except ValueError as exc:
             raise HTTPException(400, f"Estado inválido: {status}") from exc
-        bookings_q = bookings_q.filter(Booking.status == status_enum)
+        # Firmado y por pagar es la misma etapa para el músico («Esperando el pago del cliente»).
+        waiting_payment = (BookingStatus.contract_pending, BookingStatus.contract_signed)
+        wanted = waiting_payment if status_enum in waiting_payment else (status_enum,)
+        bookings_q = bookings_q.filter(Booking.status.in_(wanted))
 
     bookings = bookings_q.all()
     from app.services.booking_lifecycle import expire_stale_quote_bookings

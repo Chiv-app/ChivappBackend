@@ -106,10 +106,10 @@ def _contractor_user_from_booking(db: Session, booking: Booking) -> User:
         .first()
     )
     if not contractor:
-        raise HTTPException(404, "Contratista no encontrado")
+        raise HTTPException(404, "Cliente no encontrado")
     user = db.query(User).filter(User.id == contractor.user_id).first()
     if not user:
-        raise HTTPException(404, "Usuario contratista no encontrado")
+        raise HTTPException(404, "Usuario cliente no encontrado")
     return user
 
 
@@ -354,7 +354,7 @@ def request_booking_change(
     if payload.price_agreed is not None:
         raise HTTPException(
             400,
-            "El contratista no puede modificar el precio",
+            "El cliente no puede modificar el precio",
         )
 
     has_change = any(
@@ -433,7 +433,7 @@ def decide_booking_change(
 
     requester = booking.change_requested_by
     if requester != UserRole.contractor.value:
-        raise HTTPException(400, "No hay una solicitud de cambio del contratista")
+        raise HTTPException(400, "No hay una solicitud de cambio del cliente")
 
     notify_target = _contractor_user_from_booking(db, booking)
 
@@ -489,7 +489,7 @@ def cancel_booking_change(
             user=musician_user,
             type="booking_change_withdrawn",
             title="Solicitud de cambio retirada",
-            message="El contratista retiró su solicitud de cambio de la reserva.",
+            message="El cliente retiró su solicitud de cambio de la reserva.",
             booking_id=str(booking.id),
         )
     except HTTPException:
@@ -873,7 +873,7 @@ def accept_booking_complaint(
     from app.services.settlement import serialize_complaint
 
     if current_user.role != UserRole.musician:
-        raise HTTPException(403, "Solo el músico puede aceptar la queja")
+        raise HTTPException(403, "Solo el músico puede aceptar el reclamo")
 
     booking = get_booking_or_404(db, booking_id)
     assert_booking_musician_owner(db, booking, current_user)
@@ -884,14 +884,14 @@ def accept_booking_complaint(
         .first()
     )
     if not complaint:
-        raise HTTPException(404, "No hay queja en esta reserva")
+        raise HTTPException(404, "No hay reclamo en esta reserva")
     if complaint.status != BookingComplaintStatus.open:
-        raise HTTPException(400, "La queja ya fue respondida o liquidada")
+        raise HTTPException(400, "El reclamo ya fue respondido o liquidado")
 
     complaint.status = BookingComplaintStatus.musician_accepted
     complaint.musician_responded_at = datetime.utcnow()
     complaint.musician_response = "\n\n".join(
-        part for part in (complaint.musician_response, "Queja aceptada por el músico.") if part
+        part for part in (complaint.musician_response, "Reclamo aceptado por el músico.") if part
     )
 
     contractor_user = _contractor_user_from_booking(db, booking)
@@ -930,9 +930,9 @@ def respond_booking_complaint(
         .first()
     )
     if not complaint:
-        raise HTTPException(404, "No hay queja en esta reserva")
+        raise HTTPException(404, "No hay reclamo en esta reserva")
     if complaint.status != BookingComplaintStatus.open:
-        raise HTTPException(400, "La queja ya fue respondida o liquidada")
+        raise HTTPException(400, "El reclamo ya fue respondido o liquidado")
 
     if payload.evidence_url:
         from app.services.uploads import assert_private_upload_owned
@@ -1008,7 +1008,7 @@ def validate_booking_refund(
                 amount=amount,
                 booking_id=booking.id,
                 payment_id=payment.id,
-                description=f"Reembolso manual por queja #{complaint.id}",
+                description=f"Reembolso manual por reclamo #{complaint.id}",
                 meta={"complaint_id": str(complaint.id), "source": "complaint_settlement"},
             )
 
@@ -1298,7 +1298,7 @@ def close_show(
     if was_open:
         _finish_show(db, booking)
         mark_booking_notifications_read(db, user_id=current_user.id, booking_id=booking.id)
-        message = "El artista cerró el show. Cuéntanos cómo te fue."
+        message = "El músico cerró el show. Cuéntanos cómo te fue."
         if is_claim_window_open(booking):
             message += (
                 " Si hubo un problema, puedes reclamar hasta el "
@@ -1358,7 +1358,7 @@ def report_show_problem(
         )
     )
     _finish_show(db, booking)
-    message = "El artista reportó un problema con el show y nuestro equipo lo está revisando."
+    message = "El músico reportó un problema con el show y nuestro equipo lo está revisando."
     if is_claim_window_open(booking):
         message += (
             " Puedes contarnos tu versión hasta el "
@@ -1489,7 +1489,7 @@ def complete_booking(
     ):
         raise HTTPException(
             400,
-            "Para cerrar la reserva antes de las 24h de finalizado el show es necesario que tanto el contratista como el músico hayan registrado su reseña final (o exista una queja registrada).",
+            "Para cerrar la reserva antes de las 24h de finalizado el show es necesario que tanto el cliente como el músico hayan registrado su reseña final (o exista un reclamo registrado).",
         )
 
     # Funds stay retained in the platform as app debt until an admin settles.

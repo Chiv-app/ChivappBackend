@@ -109,7 +109,7 @@ def detach_booking_from_payout_request(db: Session, booking: Booking) -> None:
         request.status = "closed"
         request.processed_at = datetime.utcnow()
         request.rejection_reason = (
-            "El show de este retiro se pagó aparte, al resolver la queja."
+            "El show de este retiro se pagó aparte, al resolver el reclamo."
         )
     db.flush()
 
@@ -479,14 +479,29 @@ def musician_released_amount(
 ) -> Decimal:
     """Parte del músico ya liberada.
 
-    Si hubo un reembolso por queja ejecutado, sale del pool del músico: se descuenta aquí
-    porque el pago original queda `released` por el bruto completo.
+    Si el reclamo se resolvió con una devolución al cliente, sale del pool del músico: se descuenta aquí
+    porque el pago original queda `released` por el bruto completo. No espera a que el cliente confirme la
+    devolución: al músico ya se le transfirió solo su parte.
     """
     base = musician_portion_of_paid(booking, Decimal(str(released_gross or 0)))
     refunded = Decimal("0.00")
-    if complaint is not None and (complaint.refund_status or "") == REFUND_STATUS_COMPLETED:
+    if complaint is not None and (
+        complaint.status == BookingComplaintStatus.settled or complaint.refund_status == REFUND_STATUS_COMPLETED
+    ):
         refunded = Decimal(str(complaint.admin_contractor_refund or 0))
     return max(base - refunded, Decimal("0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def musician_event_income(booking: Booking, complaint: BookingComplaint | None = None) -> Decimal | None:
+    """Lo que el músico recibe por el show: su tarifa o, si hubo un reclamo repartido, el monto que le tocó."""
+    if (
+        complaint is not None
+        and complaint.status == BookingComplaintStatus.settled
+        and complaint.admin_musician_amount is not None
+        and booking.payment_mode != "direct"
+    ):
+        return Decimal(str(complaint.admin_musician_amount))
+    return Decimal(str(booking.price_agreed)) if booking.price_agreed is not None else None
 
 
 def deduct_musician_chargeback_debt(

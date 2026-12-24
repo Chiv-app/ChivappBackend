@@ -57,7 +57,7 @@ def _contractor(db: Session) -> tuple[User, ContractorProfile]:
     suffix = uuid.uuid4().hex[:8]
     user = User(
         email=f"c_{suffix}@test.com",
-        fullname="Contratante",
+        fullname="Cliente",
         role=UserRole.contractor,
         is_active=True,
         is_verified=True,

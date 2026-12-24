@@ -535,7 +535,7 @@ def _confirm_booking_notifications_and_calendar(db: Session, booking: Booking) -
                 location_address=booking.location_address or "",
                 musician_email=musician_user.email,
                 contractor_email=contractor_user.email,
-                contractor_name=contractor_user.fullname or "Contratista",
+                contractor_name=contractor_user.fullname or "Cliente",
                 musician_name=musician.stage_name,
                 musician_phone=musician_user.phone or "",
                 contractor_phone=contractor_user.phone or "",
@@ -562,7 +562,7 @@ def _confirm_booking_notifications_and_calendar(db: Session, booking: Booking) -
                     booking, contractor_evt_id, role="contractor"
                 )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("No se pudo enviar la reserva al Google Calendar del contratista: %s", exc)
+            logger.warning("No se pudo enviar la reserva al Google Calendar del cliente: %s", exc)
 
 
 def process_approved_mercadopago_payment(db: Session, payment_data: dict[str, Any]) -> Payment | None:
@@ -584,7 +584,12 @@ def process_approved_mercadopago_payment(db: Session, payment_data: dict[str, An
 
     # Bloquear la reserva y luego el perfil del músico (orden canónico SEC4-12:
     # Booking -> MusicianProfile -> Payment) para serializar webhooks y /process.
-    booking = db.get(Booking, booking_uuid, with_for_update=True)
+    # Se releen reserva y pagos: otra petición pudo confirmarlos mientras esta esperaba a Mercado Pago, y la
+    # sesión conservaría lo que leyó antes (se confirmaría dos veces).
+    db.flush()
+    booking = db.get(Booking, booking_uuid, with_for_update=True, populate_existing=True)
+    if booking:
+        db.query(Payment).filter(Payment.booking_id == booking.id).populate_existing().all()
     if not booking:
         logger.warning("Reserva no encontrada para pago %s: %s", payment_id, booking_id_str)
         return None
@@ -689,7 +694,7 @@ def process_approved_mercadopago_payment(db: Session, payment_data: dict[str, An
                     notify_admins(
                         db,
                         type="payment_alert",
-                        title="Disputa / mediación abierta en Mercado Pago",
+                        title="Reclamo / mediación abierta en Mercado Pago",
                         message=(
                             f"El pago MP {payment_id} por S/ {amount:.2f} de la reserva "
                             f"{str(booking.id)[:8]} entró en mediación ('in_mediation'). "
@@ -898,10 +903,22 @@ def process_approved_mercadopago_payment(db: Session, payment_data: dict[str, An
     is_approved = (status == "approved")
     if is_approved:
         currency = payment_data.get("currency_id") or "PEN"
+        from app.services.platform_payment import contractor_payable_total, sync_booking_platform_fee
+
+        promo_total = contractor_payable_total(booking) if booking.first_booking_promo_applied else None
         try:
             expected = expected_payment_amount(db, booking, payment_type)
         except ValueError:
             expected = None
+        if (
+            promo_total is not None
+            and not booking.first_booking_promo_applied
+            and abs(amount - promo_total) <= AMOUNT_TOLERANCE
+        ):
+            # Empezó a pagar con la promoción antes de usarla en otra reserva: se respeta lo que se le cobró.
+            booking.first_booking_promo_applied = True
+            sync_booking_platform_fee(db, booking, use_current_settings=False)
+            expected = promo_total
         if currency != "PEN" or expected is None or abs(amount - expected) > AMOUNT_TOLERANCE:
             # Se registra el pago para conciliación, pero no confirma la reserva.
             logger.error(
@@ -1159,6 +1176,42 @@ def process_approved_mercadopago_payment(db: Session, payment_data: dict[str, An
     return payment
 
 
+class UnknownChargeResult(Exception):
+    """Mercado Pago recibió el cobro, pero no sabemos qué pasó con él."""
+
+
+def _post_payment(headers: dict[str, str], body: dict[str, Any]) -> httpx.Response:
+    """Envía el cobro. Si la respuesta se pierde, lo repite una vez con la misma clave de idempotencia:
+    Mercado Pago devuelve el cobro original, nunca hace otro."""
+    may_have_charged = False
+    last_error: Exception | None = None
+    # Los dos tiempos suman menos que la espera de la pantalla de pago (45 s).
+    for timeout in (30.0, 10.0):
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.post(
+                    f"{MERCADO_PAGO_API_BASE}/v1/payments", headers=headers, json=body
+                )
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            last_error = exc
+            continue
+        except httpx.TransportError as exc:
+            may_have_charged = True
+            last_error = exc
+            continue
+        if resp.status_code >= 500:
+            may_have_charged = True
+            last_error = UnknownChargeResult(f"HTTP {resp.status_code}")
+            continue
+        if resp.status_code >= 400 and may_have_charged:
+            break
+        return resp
+    if may_have_charged:
+        raise UnknownChargeResult(str(last_error)) from last_error
+    assert last_error is not None
+    raise last_error
+
+
 def process_direct_payment(
     db: Session,
     booking: Booking,
@@ -1242,64 +1295,63 @@ def process_direct_payment(
         headers["X-meli-session-id"] = device_id
 
     try:
-        with httpx.Client(timeout=30.0) as client:
-            resp = client.post(
-                f"{MERCADO_PAGO_API_BASE}/v1/payments",
-                headers=headers,
-                json=mp_body,
+        resp = _post_payment(headers, mp_body)
+        data = resp.json()
+        if resp.status_code >= 400:
+            safe_body = {k: v for k, v in mp_body.items() if k not in ("token", "payer")}
+            logger.error(
+                "Error al procesar pago directo en Mercado Pago: %s %s - Body: %s",
+                resp.status_code,
+                resp.text,
+                safe_body,
             )
-            data = resp.json()
-            if resp.status_code >= 400:
-                safe_body = {k: v for k, v in mp_body.items() if k not in ("token", "payer")}
-                logger.error(
-                    "Error al procesar pago directo en Mercado Pago: %s %s - Body: %s",
-                    resp.status_code,
-                    resp.text,
-                    safe_body,
-                )
-                if in_flight_payment_id:
-                    try:
-                        p_err = db.get(Payment, in_flight_payment_id, with_for_update=True)
-                        if p_err and p_err.status == PaymentStatus.initiated and not p_err.gateway_payment_id:
-                            p_err.status = PaymentStatus.rejected
-                            p_err.rejection_reason = str(data.get("error") or "api_error")
-                            meta_err = dict(p_err.gateway_metadata or {}) if isinstance(p_err.gateway_metadata, dict) else {}
-                            meta_err["in_flight_direct"] = False
-                            p_err.gateway_metadata = meta_err
-                            db.commit()
-                    except Exception:
-                        db.rollback()
-                message = data.get("message") or "El pago no pudo ser procesado."
-                cause = data.get("cause")
-                if cause and isinstance(cause, list) and len(cause) > 0:
-                    first_cause = cause[0]
-                    desc = first_cause.get("description")
-                    if desc:
-                        message = f"{message}: {desc}"
-                return {
-                    "success": False,
-                    "status": "rejected",
-                    "status_detail": data.get("error") or "api_error",
-                    "payment_id": None,
-                    "message": message,
-                }
+            if in_flight_payment_id:
+                try:
+                    p_err = db.get(Payment, in_flight_payment_id, with_for_update=True, populate_existing=True)
+                    if p_err and p_err.status == PaymentStatus.initiated and not p_err.gateway_payment_id:
+                        p_err.status = PaymentStatus.rejected
+                        p_err.rejection_reason = str(data.get("error") or "api_error")
+                        meta_err = dict(p_err.gateway_metadata or {}) if isinstance(p_err.gateway_metadata, dict) else {}
+                        meta_err["in_flight_direct"] = False
+                        p_err.gateway_metadata = meta_err
+                        db.commit()
+                except Exception:
+                    db.rollback()
+            message = data.get("message") or "El pago no pudo ser procesado."
+            cause = data.get("cause")
+            if cause and isinstance(cause, list) and len(cause) > 0:
+                first_cause = cause[0]
+                desc = first_cause.get("description")
+                if desc:
+                    message = f"{message}: {desc}"
+            return {
+                "success": False,
+                "status": "rejected",
+                "status_detail": data.get("error") or "api_error",
+                "payment_id": None,
+                "message": message,
+            }
     except Exception as exc:
         logger.error("Excepción al contactar con Mercado Pago v1/payments: %s", exc)
+        may_have_charged = not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
         # WP-05 step 5: Si la respuesta de MP se pierde (network_error), dejar una fila
         # 'initiated' con la clave de idempotencia para que la conciliación (WP-01) la resuelva.
         try:
             net_meta = {
                 "in_flight_direct": False,
                 "network_error": True,
+                "charge_uncertain": may_have_charged,
+                "network_error_at": datetime.utcnow().isoformat(),
                 "idempotency_key": idempotency_key,
                 "booking_id": str(booking.id),
                 "payment_method": payment_method_id,
             }
             if in_flight_payment_id:
-                p_net = db.get(Payment, in_flight_payment_id, with_for_update=True)
-                if p_net:
+                p_net = db.get(Payment, in_flight_payment_id, with_for_update=True, populate_existing=True)
+                # Si el aviso de Mercado Pago llegó mientras tanto, el pago ya tiene sus datos reales.
+                if p_net and p_net.status == PaymentStatus.initiated and not p_net.gateway_payment_id:
                     p_net.gateway_metadata = net_meta
-                    db.commit()
+                db.commit()
             else:
                 existing_init = (
                     db.query(Payment)
@@ -1328,12 +1380,23 @@ def process_direct_payment(
         except Exception as db_exc:
             db.rollback()
             logger.warning("No se pudo persistir fila initiated tras network_error en reserva %s: %s", booking.id, db_exc)
+        if may_have_charged:
+            return {
+                "success": False,
+                "status": "pending",
+                "status_detail": "reconciliation_required",
+                "payment_id": None,
+                "message": (
+                    "Mercado Pago tardó más de lo normal en responder y puede que tu pago ya se haya hecho. "
+                    "Lo estamos verificando: no vuelvas a pagar todavía."
+                ),
+            }
         return {
             "success": False,
             "status": "error",
             "status_detail": "network_error",
             "payment_id": None,
-            "message": "Error de comunicación con la pasarela de pago. Inténtalo nuevamente en unos instantes.",
+            "message": "No pudimos conectarnos con Mercado Pago y no se hizo ningún cobro. Inténtalo en unos instantes.",
         }
 
     status = data.get("status")

@@ -5,7 +5,7 @@ El modelo conversa con el cliente y, cuando necesita algo exacto, pide una herra
 - `update_reservation`: valida y guarda los datos de la reserva que dio el cliente.
 - `quote`: cotiza con los paquetes, zonas y recargos del músico (el precio nunca lo decide el modelo).
 - `check_availability`: revisa la agenda de Chivapp y Google Calendar.
-- `search_knowledge`: busca en la contrata, la política de cancelación y el perfil (pgvector).
+- `search_knowledge`: busca en el contrato, la política de cancelación y el perfil (pgvector).
 - `create_booking_link`: crea o actualiza el enlace de pago precargado.
 - `handoff_to_musician`: deriva la conversación al músico y le avisa.
 
@@ -117,7 +117,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "type": "function",
         "name": "search_knowledge",
         "description": (
-            "Busca en la contrata del músico, la política de cancelación de Chivapp y su perfil. Úsala para pagos, "
+            "Busca en el contrato del músico, la política de cancelación de Chivapp y su perfil. Úsala para pagos, "
             "cancelaciones, qué incluye el show, repertorio, equipo y llegada. No inventes nada fuera de lo que devuelva."
         ),
         "parameters": {
@@ -218,6 +218,7 @@ class AgentTurn:
     booking_link_url: str | None = None
     quote_result: dict[str, Any] | None = None
     handed_off: bool = False
+    discount_counted: bool = False
     escalation: str | None = None  # motivo por el que las reglas del músico piden derivar
     whatsapp_actions: dict[str, Any] = field(default_factory=dict)
 
@@ -365,8 +366,8 @@ def tool_update_reservation(turn: AgentTurn, args: dict[str, Any]) -> dict[str, 
 
 def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
     from app.services.musician_assistant import (
-        _default_packages_for_profile,
         calculate_smart_quote,
+        cheaper_option,
         compute_driving_route_google,
         geocode_address_google,
     )
@@ -424,20 +425,22 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
             if route is not None:
                 state["driving_distance_km"], state["driving_duration_minutes"] = route
     note: str | None = None
+    asks_discount = bool(args.get("wants_discount"))
     if args.get("wants_cheaper"):
-        packages = list(turn.config.packages or []) or _default_packages_for_profile(turn.profile)
-        base = calculate_smart_quote(
+        option = cheaper_option(
             turn.profile, turn.config, members_count=state.get("members_count"), duration_hours=state.get("duration_hours")
-        )["base_price"]
-        cheaper = [p for p in packages if float(p.get("price") or 0) < base]
-        if cheaper:
-            option = max(cheaper, key=lambda p: float(p.get("price") or 0))
-            state["members_count"] = int(option.get("members_count") or 1)
-            note = f"Se ofrece el paquete más económico: {option.get('name')}."
+        )
+        if option:
+            state["members_count"] = option["members_count"]
+            note = f"Se ofrece un paquete más económico: {option['package_name']}."
         elif float(turn.config.max_discount_amount or 0) > 0 or float(turn.config.max_discount_percent or 0) > 0:
-            state["requested_discount"] = True
-            note = "No hay un paquete más económico; se aplicó el descuento máximo del músico."
-    if args.get("wants_discount"):
+            asks_discount = True
+            note = "No hay un paquete más económico."
+        else:
+            note = "No hay un paquete más económico ni descuentos: este es el mejor precio."
+    if asks_discount and not turn.discount_counted:
+        # Una sola ronda por mensaje del cliente, aunque el modelo cotice varias veces.
+        turn.discount_counted = True
         state["requested_discount"] = True
         state["discount_round"] = int(state.get("discount_round") or 0) + 1
 
@@ -514,7 +517,28 @@ def tool_check_availability(turn: AgentTurn, _args: dict[str, Any]) -> dict[str,
     end = _event_end(turn, start)
     ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, end)
     turn.state["availability_ok"] = bool(ok)
+    if not ok:
+        own = _own_booking(turn, ev_date, start, end)
+        if own:
+            return own
     return {"disponible": bool(ok), "detalle": reason}
+
+
+def _own_booking(turn: AgentTurn, ev_date: date, start: time, end: time | None) -> dict[str, Any] | None:
+    """Respuesta de herramienta cuando la hora está ocupada por la reserva ya pagada de este mismo cliente."""
+    from app.services.musician_assistant import client_own_booking, own_booking_message
+
+    booking = client_own_booking(
+        turn.db, profile=turn.profile, conversation=turn.conversation, event_date=ev_date, start_time=start, end_time=end
+    )
+    if booking is None:
+        return None
+    return {
+        "reserva_propia": True,
+        "aviso": "Esa hora está ocupada por la reserva que este cliente ya pagó. No le digas que no está disponible ni "
+        "le crees otro enlace.",
+        "detalle": own_booking_message(booking),
+    }
 
 
 def tool_search_knowledge(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
@@ -522,7 +546,7 @@ def tool_search_knowledge(turn: AgentTurn, args: dict[str, Any]) -> dict[str, An
     found, mode = search_knowledge(turn.db, turn.profile, turn.config, query, k=5)
     turn.knowledge_used.extend({"source": f["source"], "ref": f["ref"], "score": f["score"]} for f in found)
     if mode == "vacio":
-        return {"fragmentos": [], "aviso": "No encontré nada sobre eso en la contrata ni en el perfil. No lo inventes."}
+        return {"fragmentos": [], "aviso": "No encontré nada sobre eso en el contrato ni en el perfil. No lo inventes."}
     return {"fragmentos": [{"origen": f["source"], "texto": f["content"]} for f in found]}
 
 
@@ -547,6 +571,9 @@ def tool_create_booking_link(turn: AgentTurn, _args: dict[str, Any]) -> dict[str
     ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, end)
     turn.state["availability_ok"] = bool(ok)
     if not ok:
+        own = _own_booking(turn, ev_date, start, end)
+        if own:
+            return own
         return {"error": f"El músico no está libre en ese horario: {reason}"}
     # El precio del enlace siempre sale de una cotización con los datos actuales.
     quote_result = tool_quote(turn, {})
@@ -576,7 +603,9 @@ def tool_ask_musician(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
     question = str(args.get("question") or "").strip()
     if not question:
         return {"error": "Falta la duda del cliente."}
-    pending = register_pending_question(turn.db, turn.profile, turn.conversation, question, turn.user_message)
+    pending = register_pending_question(
+        turn.db, turn.profile, turn.conversation, question, turn.user_message, notify=turn.user
+    )
     return {"ok": True, "aviso": "Anoté la duda para el músico. Dile al cliente que él se lo confirmará por aquí.", "veces": pending.asked_count}
 
 
@@ -627,7 +656,7 @@ def tool_reset_reservation(turn: AgentTurn, _args: dict[str, Any]) -> dict[str, 
 
 
 def tool_check_booking_status(turn: AgentTurn, _args: dict[str, Any]) -> dict[str, Any]:
-    from app.models.booking import Booking
+    from app.models.booking import Booking, BookingStatus
     from app.models.booking_link import BookingLinkStatus
 
     link_id = getattr(turn.conversation, "last_booking_link_id", None)
@@ -641,11 +670,18 @@ def tool_check_booking_status(turn: AgentTurn, _args: dict[str, Any]) -> dict[st
     if link.status == BookingLinkStatus.completed and link.booking_id:
         booking = turn.db.get(Booking, link.booking_id)
         booking_status = booking.status.value if booking and hasattr(booking.status, "value") else str(getattr(booking, "status", "confirmada"))
+        if booking is not None and booking.status == BookingStatus.cancelled:
+            return {
+                "tiene_enlace": True,
+                "estado": "reserva_cancelada",
+                "estado_reserva": booking_status,
+                "detalle": "Esa reserva fue cancelada. El detalle y el reembolso, si corresponde, están en su reserva en Chivapp.",
+            }
         return {
             "tiene_enlace": True,
             "estado": "pagado_y_confirmado",
             "estado_reserva": booking_status,
-            "fecha": link.event_date.isoformat() if link.event_date else None,
+            "fecha": booking.event_date.isoformat() if booking else (link.event_date.isoformat() if link.event_date else None),
             "detalle": "El cliente ya completó el pago y la reserva quedó registrada en Chivapp.",
         }
     now = datetime.utcnow()

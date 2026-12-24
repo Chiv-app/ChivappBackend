@@ -21,7 +21,7 @@ def _range_or_400(start: date, end: date) -> CalendarRange:
 
 def _assert_calendar_user(user: User) -> None:
     if user.role not in (UserRole.musician, UserRole.contractor):
-        raise HTTPException(status_code=403, detail="El calendario es para músicos y contratantes.")
+        raise HTTPException(status_code=403, detail="El calendario es para músicos y clientes.")
 
 
 @router.get("/events", response_model=CalendarEventsOut)

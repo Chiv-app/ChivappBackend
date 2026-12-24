@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.api import deps
 from app.core.timezone import now_peru
 from app.models.musician_availability import MusicianAvailability
-from app.models.musician_profile import MusicianProfile
+from app.models.musician_profile import AvailabilityType, MusicianProfile
 from app.models.musician_media import MusicianMedia, MediaType
 from app.models.profile_status import ProfileStatus
 from app.models.user import User
@@ -109,13 +109,26 @@ def _execute_musician_search(
         ]
         query = query.filter(or_(*conditions))
 
+    from sqlalchemy import case, func as sa_func, null, or_ as sa_or
+
+    # Quien cobra solo por hora no tiene precio por evento, aunque conserve uno antiguo guardado.
+    event_price = case(
+        (MusicianProfile.availability_type == AvailabilityType.hourly, null()),
+        else_=MusicianProfile.price_per_event,
+    )
+    only_hourly = event_price.is_(None)
+
+    # Con presupuesto, los que cobran por hora también aparecen: el total depende de cuántas horas pidan.
     if filters.min_price_per_event is not None:
-        query = query.filter(MusicianProfile.price_per_event >= filters.min_price_per_event)
+        query = query.filter(sa_or(event_price >= filters.min_price_per_event, only_hourly))
 
     if filters.max_price_per_event is not None:
-        query = query.filter(MusicianProfile.price_per_event <= filters.max_price_per_event)
-
-    from sqlalchemy import case, func as sa_func
+        query = query.filter(
+            sa_or(
+                event_price <= filters.max_price_per_event,
+                only_hourly & (MusicianProfile.price_per_hour <= filters.max_price_per_event),
+            )
+        )
 
     skip = max(filters.skip, 0)
     limit = max(min(filters.limit, 50), 1)
@@ -134,7 +147,14 @@ def _execute_musician_search(
         (sa_func.length(sa_func.btrim(sa_func.coalesce(MusicianProfile.id_document_url, ""))) > 0, 1),
         else_=0,
     )
+    # El precio por hora no se compara con el precio por evento: los que cobran por hora van al final.
+    chosen_order = {
+        "price_asc": (event_price.asc().nulls_last(), MusicianProfile.price_per_hour.asc().nulls_last()),
+        "price_desc": (event_price.desc().nulls_last(), MusicianProfile.price_per_hour.desc().nulls_last()),
+        "rating_desc": (MusicianProfile.rating_avg.desc().nulls_last(),),
+    }.get(filters.sort_by, ())
     query = query.order_by(None).order_by(
+        *chosen_order,
         (has_photo_expr + has_bio_expr + has_doc_expr).desc(),
         MusicianProfile.rating_avg.desc().nullslast(),
         MusicianProfile.created_at.desc(),
@@ -216,7 +236,13 @@ def _execute_musician_search(
                 zone=m.location_zone,
                 genres=m.genres or [],
                 instruments=m.instruments or [],
-                price_per_event=float(m.price_per_event) if m.price_per_event is not None else None,
+                price_per_event=(
+                    float(m.price_per_event)
+                    if m.price_per_event is not None and m.availability_type != AvailabilityType.hourly
+                    else None
+                ),
+                price_per_hour=float(m.price_per_hour) if m.price_per_hour is not None else None,
+                availability_type=m.availability_type.value if m.availability_type else None,
                 rating_avg=float(m.rating_avg) if m.rating_avg is not None else None,
                 rating_count=int(m.rating_count) if m.rating_count is not None else None,
                 main_image_url=main_image_by_musician.get(m.id) or m.profile_image_url,

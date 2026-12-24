@@ -45,8 +45,8 @@ from app.services.musician_assistant import get_or_create_assistant_config, get_
 router = APIRouter(tags=["Musician AI Assistant Training"])
 
 CONTRACT_TOPIC_MESSAGE = (
-    "Eso ya lo define tu contrata y la política de cancelación de Chivapp; el asistente lo responde desde ahí. "
-    "Si quieres cambiarlo, edita tu contrata."
+    "Eso ya lo define tu contrato y la política de cancelación de Chivapp; el asistente lo responde desde ahí. "
+    "Si quieres cambiarlo, edita tu contrato."
 )
 MAX_ENTRIES_PER_PROFILE = 100
 

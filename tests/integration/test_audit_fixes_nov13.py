@@ -259,16 +259,16 @@ def test_every_template_slug_used_in_code_is_defined():
 
 # ------------------------------------------------------------------ pago en vuelo
 def test_in_flight_direct_payment_expires_after_ten_minutes():
-    from app.api.v1.endpoints.payments import _is_live_in_flight_direct
+    from app.services.payment_guard import is_live_in_flight_direct
 
     fresh = SimpleNamespace(gateway_metadata={"in_flight_direct": True}, created_at=datetime.utcnow())
     stale = SimpleNamespace(
         gateway_metadata={"in_flight_direct": True}, created_at=datetime.utcnow() - timedelta(minutes=11)
     )
     other = SimpleNamespace(gateway_metadata={}, created_at=datetime.utcnow())
-    assert _is_live_in_flight_direct(fresh) is True
-    assert _is_live_in_flight_direct(stale) is False
-    assert _is_live_in_flight_direct(other) is False
+    assert is_live_in_flight_direct(fresh) is True
+    assert is_live_in_flight_direct(stale) is False
+    assert is_live_in_flight_direct(other) is False
 
 
 # ------------------------------------------------------------------ PDF de contrato del músico

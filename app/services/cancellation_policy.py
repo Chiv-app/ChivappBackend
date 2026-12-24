@@ -186,10 +186,10 @@ def quote_cancellation(
     base = _refundable_base(booking, paid)
     if cancelled_by == "musician":
         percent = 100
-        rule = "Cancelación del músico: reembolso del 100 % de la tarifa del artista"
+        rule = "Cancelación del músico: reembolso del 100 % de la tarifa del músico"
     elif cancelled_by == "admin":
         percent = 100 if admin_refund_percent is None else admin_refund_percent
-        rule = f"Cancelación de la plataforma: reembolso del {percent} % de la tarifa del artista"
+        rule = f"Cancelación de la plataforma: reembolso del {percent} % de la tarifa del músico"
     else:
         full_d, partial_d, partial_pct = _resolve_booking_cancellation_policy(db, booking)
         percent, rule = contractor_refund_percent(

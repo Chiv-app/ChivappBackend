@@ -183,7 +183,7 @@ def create_booking_event(
         f"<b>Reserva confirmada en Chivapp</b> (#{str(booking_id)[:8]})",
         "<br>",
         f"<b>Músico:</b> {_h(musician_name)} ({_h(musician_phone) or 'Sin teléfono'})",
-        f"<b>Contratista:</b> {_h(contractor_name)} ({_h(contractor_phone) or 'Sin teléfono'})",
+        f"<b>Cliente:</b> {_h(contractor_name)} ({_h(contractor_phone) or 'Sin teléfono'})",
         "<br>",
         f"<b>Lugar:</b> {_h(location_address)}, {_h(location_zone)}, {_h(location_city)}",
         "<br>",
@@ -411,7 +411,7 @@ def cancel_booking_calendar_event(db, booking, musician_user=None) -> bool:
             if _delete_user_oauth_calendar_event(contractor_user, contractor_event_id):
                 deleted = True
         except Exception as exc:
-            logger.warning("Error eliminando evento OAuth del contratista %s: %s", contractor_event_id, exc)
+            logger.warning("Error eliminando evento OAuth del cliente %s: %s", contractor_event_id, exc)
 
     if member_events and db is not None:
         try:
@@ -643,7 +643,7 @@ def sync_booking_calendar(db, booking_id: str, include_contractor: bool, ensembl
         f"<b>Reserva confirmada en Chivapp</b> (#{str(booking.id)[:8]})",
         "<br>",
         f"<b>Músico:</b> {_h(musician_name)} ({_h(musician_phone) or 'Sin teléfono'})",
-        f"<b>Contratista:</b> {_h(contractor_name)}{contractor_contact}",
+        f"<b>Cliente:</b> {_h(contractor_name)}{contractor_contact}",
         "<br>",
         f"<b>Lugar:</b> {_h(booking.location_address)}, {_h(booking.location_reference)}, {_h(booking.location_city)}",
         "<br>",
@@ -818,7 +818,7 @@ def sync_participant_booking_calendar(
         f"<b>Reserva confirmada en Chivapp</b> (#{str(booking.id)[:8]})",
         "<br>",
         f"<b>Músico:</b> {_h(musician_name)} ({_h(musician_phone) or 'Sin teléfono'})",
-        f"<b>Contratista:</b> {_h(contractor_name)}{contractor_contact}",
+        f"<b>Cliente:</b> {_h(contractor_name)}{contractor_contact}",
         "<br>",
         f"<b>Lugar:</b> {_h(booking.location_address)}, {_h(booking.location_reference)}, {_h(booking.location_city)}",
         "<br>",

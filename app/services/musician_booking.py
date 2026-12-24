@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.core.timezone import clock_12h
 from app.models.booking import Booking, BookingStatus
 from app.models.contract import Contract
 from app.models.contractor_profile import ContractorProfile
@@ -238,6 +239,7 @@ def create_musician_booking(
         payload.event_date,
         payload.start_time,
         end_time=payload.end_time,
+        respect_published_hours=False,
     )
 
     contractor, contractor_user = resolve_or_create_contractor_client(
@@ -427,7 +429,7 @@ def create_musician_booking(
                     title=f"Nueva convocatoria: {booking.event_type}",
                     message=(
                         f"{group_label} te convocó para {booking.event_type} "
-                        f"el {booking.event_date} a las {str(booking.start_time)[:5]}."
+                        f"el {booking.event_date} a las {clock_12h(booking.start_time)}."
                     ),
                     booking_id=str(booking.id),
                     meta={"ensemble_member_id": str(member.id)},

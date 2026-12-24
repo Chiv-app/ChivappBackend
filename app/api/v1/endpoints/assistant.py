@@ -7,7 +7,7 @@ import hmac
 import json
 import logging
 import re
-import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
@@ -61,14 +61,18 @@ from app.services.whatsapp_cloud import (
     WhatsAppSendError,
     dispatch_assistant_whatsapp_reply,
     last_send_error,
+    last_sent_ids,
     reset_send_error,
     send_text_message,
     send_typing_indicator,
 )
-from app.services.whatsapp_debounce import enqueue_whatsapp_burst
+from app.services import whatsapp_queue
 from app.services.assistant_usage import (
     AssistantQuotaExceeded,
     claim_whatsapp_message,
+    finish_whatsapp_message,
+    is_whatsapp_message_in_progress,
+    release_whatsapp_message,
     get_user_usage,
 )
 from app.services.assistant_training import get_escalation_rules, record_version
@@ -83,6 +87,8 @@ from app.services.musician_assistant import (
     get_or_create_assistant_config,
     get_or_create_whatsapp_channel,
     mark_last_message_failed,
+    mark_undelivered,
+    note_sent_ids,
     pause_for_musician_takeover,
     process_assistant_turn,
     reactivate_conversation,
@@ -103,6 +109,8 @@ AUDIO_UNAVAILABLE_REPLY = (
     "Por ahora no puedo escuchar audios. ¿Me escribes los datos de tu evento "
     "(fecha, hora, lugar y tipo de evento)? Con eso te cotizo enseguida."
 )
+# Cuánto espera un audio si otro turno del mismo chat está en curso.
+AUDIO_TURN_WAIT_SECONDS = 45
 TEXT_ONLY_REPLY = (
     "Por ahora solo puedo leer mensajes de texto. ¿Me cuentas por escrito en qué te ayudo o los datos de tu evento?"
 )
@@ -800,6 +808,7 @@ def _can_auto_interact_whatsapp(
 
 def deliver_musician_message(db: Session, user: User, conv: AssistantConversation, text_body: str) -> None:
     """Envía al cliente un mensaje del músico y lo guarda en el chat. Lanza HTTPException si WhatsApp no lo acepta."""
+    sent_ids: list[str] = []
     if conv.channel == "whatsapp":
         if not conv.client_phone:
             raise HTTPException(status_code=400, detail="Esta conversación no tiene un número de WhatsApp asociado.")
@@ -820,6 +829,7 @@ def deliver_musician_message(db: Session, user: User, conv: AssistantConversatio
             text=text_body,
         )
         error = last_send_error()
+        sent_ids = last_sent_ids()
         # El músico ve el error aquí mismo: se guarda para mostrar «Reconectar», sin mandarle además una notificación.
         record_send_result(db, user=user, channel=wa_channel, ok=sent, error=error, notify=False)
         if not sent:
@@ -836,7 +846,7 @@ def deliver_musician_message(db: Session, user: User, conv: AssistantConversatio
                 ),
             )
 
-    append_message(conv, "musician", text_body)
+    append_message(conv, "musician", text_body, **({"wa_ids": sent_ids} if sent_ids else {}))
 
 
 @router.post("/assistant/conversations/{conversation_id}/reply", response_model=AssistantConversationOut)
@@ -973,14 +983,6 @@ def _handle_account_update(db: Session, value: dict[str, Any], processed_results
     logger.info("WhatsApp: Chivapp fue desvinculado de la cuenta %s (%d canal(es)).", waba_id, len(channels))
 
 
-def _has_running_event_loop() -> bool:
-    try:
-        asyncio.get_running_loop()
-        return True
-    except RuntimeError:
-        return False
-
-
 def _finish_whatsapp_turn(
     db: Session,
     *,
@@ -1015,6 +1017,8 @@ def _finish_whatsapp_turn(
     conversation = turn_res["conversation"]
     if not ok:
         mark_last_message_failed(conversation)
+    else:
+        note_sent_ids(conversation, last_sent_ids())
     record_send_result(db, user=user, channel=channel, ok=ok, error=error, link=assistant_chat_link(conversation))
     db.commit()
     return ok
@@ -1046,18 +1050,22 @@ def _store_unattended_message(
             text=notice,
         )
         error = last_send_error() if access_token else WhatsAppSendError(code="token_missing")
-        append_message(conversation, "assistant", notice, **({} if ok else {"delivery": "failed"}))
+        append_message(conversation, "assistant", notice, **({"wa_ids": last_sent_ids()} if ok else {"delivery": "failed"}))
         record_send_result(db, user=user, channel=channel, ok=ok, error=error, link=assistant_chat_link(conversation))
     db.commit()
 
 
-def _keep_failed_message(db: Session, user_id: Any, from_phone: str, client_name: str, text: str) -> None:
+def _keep_failed_message(
+    db: Session, user_id: Any, from_phone: str, client_name: str, text: str, since: datetime | None = None
+) -> None:
     """Un fallo interno no debe perder el mensaje del cliente: queda en el chat como sin responder y se avisa al músico."""
     try:
         user = db.get(User, user_id)
         if user is None or not from_phone or not (text or "").strip():
             return
-        conversation = record_incoming_message(db, user=user, client_phone=from_phone, client_name=client_name, text=text)
+        conversation = record_incoming_message(
+            db, user=user, client_phone=from_phone, client_name=client_name, text=text, unless_saved_since=since
+        )
         notify_user(
             db,
             user=user,
@@ -1070,48 +1078,6 @@ def _keep_failed_message(db: Session, user_id: Any, from_phone: str, client_name
     except Exception:
         logger.exception("No se pudo guardar el mensaje de WhatsApp que falló.")
         db.rollback()
-
-
-def _process_debounced_whatsapp_burst(combined_text: str, meta: dict[str, Any]) -> None:
-    """Procesa una ráfaga agrupada de mensajes de WhatsApp en una sesión de BD independiente."""
-    from app.db.session import SessionLocal
-
-    db = SessionLocal()
-    try:
-        user_id = meta.get("user_id")
-        phone_number_id = str(meta.get("phone_number_id") or "")
-        from_phone = str(meta.get("from_phone") or "")
-        client_name = str(meta.get("client_name") or "Cliente WhatsApp")
-        musician_user = db.get(User, user_id)
-        if not musician_user:
-            return
-        turn_res = process_assistant_turn(
-            db,
-            user=musician_user,
-            channel_type="whatsapp",
-            message_text=combined_text,
-            client_phone=from_phone,
-            client_name=client_name,
-        )
-        reply_text = turn_res.get("reply")
-        conversation_obj = turn_res["conversation"]
-        channel = get_or_create_whatsapp_channel(db, musician_user)
-        sent_ok = _finish_whatsapp_turn(
-            db, user=musician_user, channel=channel, turn_res=turn_res, from_phone=from_phone
-        )
-        logger.info(
-            "WhatsApp ráfaga procesada: phone_number_id=%s estado=%s respuesta=%s enviada=%s",
-            phone_number_id,
-            conversation_obj.status,
-            "sí" if reply_text else "no",
-            sent_ok,
-        )
-    except Exception:
-        logger.exception("Falló el procesamiento agrupado de mensajes de WhatsApp.")
-        db.rollback()
-        _keep_failed_message(db, meta.get("user_id"), str(meta.get("from_phone") or ""), str(meta.get("client_name") or "Cliente WhatsApp"), combined_text)
-    finally:
-        db.close()
 
 
 def _handle_musician_echo(
@@ -1152,19 +1118,7 @@ def _handle_musician_echo(
     if echo.get("type") == "text":
         text_body = str(((echo.get("text") or {}).get("body")) or "").strip()
         if text_body:
-            msgs = list(conv.messages or [])
-            msgs.append(
-                {
-                    "id": uuid.uuid4().hex[:12],
-                    "sender": "musician",
-                    "text": text_body[:4000],
-                    "media_type": "text",
-                    "created_at": datetime.utcnow().isoformat(),
-                    "booking_link_token": None,
-                }
-            )
-            conv.messages = msgs
-            conv.last_message_at = datetime.utcnow()
+            append_message(conv, "musician", text_body[:4000])
 
     paused = False
     # Una pausa sin vencimiento (manual, anti-spam), un chat derivado o un número bloqueado no se tocan: ya callan.
@@ -1204,11 +1158,36 @@ async def receive_meta_whatsapp_webhook(
     except Exception:
         raise HTTPException(status_code=400, detail="JSON inválido.")
 
-    return await run_in_threadpool(_process_meta_whatsapp_webhook, db, payload)
+    processed, jobs, in_progress = await run_in_threadpool(_process_meta_whatsapp_webhook, db, payload)
+    if jobs:
+        processed += await _attend_jobs(db, jobs)
+    if in_progress:
+        # Otra petición lo tiene; si se cortó, el siguiente reenvío de Meta lo recupera.
+        raise HTTPException(status_code=503, detail="Mensaje en proceso.")
+    return {"status": "ok", "processed": processed}
 
 
-def _process_meta_whatsapp_webhook(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+@dataclass(frozen=True)
+class ChatJob:
+    """Un chat con algo por atender: lo que haya en su cola o un audio."""
+
+    user_id: UUID
+    client_phone: str
+    client_name: str
+    text: str | None = None
+    audio_base64: str | None = None
+    audio_mime: str = "audio/ogg"
+    message_id: str = ""
+
+
+def _process_meta_whatsapp_webhook(
+    db: Session, payload: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[ChatJob], bool]:
+    """Registra lo que llegó. Devuelve lo ya resuelto, los chats que el asistente debe atender y si algún mensaje
+    reenviado sigue en manos de otra petición."""
+    in_progress = False
     processed_results: list[dict[str, Any]] = []
+    jobs: list[ChatJob] = []
     # Qué avisa Meta (sin contenido ni teléfonos): p. ej. "messages:mensajes=1" o "smb_message_echoes:ecos=1".
     # Si el músico escribe desde su celular y no aparece ningún "smb_message_echoes", Meta no está enviando ecos
     # (falta suscribir ese campo en el webhook de la app).
@@ -1261,6 +1240,8 @@ def _process_meta_whatsapp_webhook(db: Session, payload: dict[str, Any]) -> dict
                 if result:
                     processed_results.append(result)
 
+            processed_results += _handle_failed_deliveries(db, musician_user, channel, value.get("statuses") or [])
+
             # 2. Mensajes entrantes de clientes
             contacts_map: dict[str, str] = {}
             for c in value.get("contacts") or []:
@@ -1275,205 +1256,333 @@ def _process_meta_whatsapp_webhook(db: Session, payload: dict[str, Any]) -> dict
                     continue
                 # Meta reenvía el mismo mensaje si tarda la respuesta: se procesa una sola vez.
                 if not claim_whatsapp_message(db, str(msg.get("id") or "")):
+                    # Si la primera entrega se cortó antes de atenderlo, sigue en la cola: se atiende ahora.
+                    in_progress = in_progress or is_whatsapp_message_in_progress(db, str(msg.get("id") or ""))
+                    jobs.append(ChatJob(musician_user.id, from_phone, contacts_map.get(from_phone) or "Cliente WhatsApp"))
                     continue
 
-                # Si el mensaje viene marcado como enviado por el mismo número del negocio, pausar bot
-                if msg.get("from_me") is True:
-                    # Mismo trato que un eco: lo escribió el músico desde su celular.
-                    result = _handle_musician_echo(
-                        db, musician_user, channel, {**msg, "to": msg.get("to") or from_phone}
-                    )
-                    if result:
-                        processed_results.append(result)
-                    continue
-
-                msg_type = msg.get("type")
-                client_name = contacts_map.get(from_phone) or "Cliente WhatsApp"
-                text_body: str | None = None
-                audio_b64: str | None = None
-                audio_mime = "audio/ogg"
-
-                if msg_type == "text":
-                    text_body = ((msg.get("text") or {}).get("body") or "").strip()
-                elif msg_type == "location":
-                    loc = msg.get("location") or {}
-                    loc_parts = [
-                        str(loc.get("name") or "").strip(),
-                        str(loc.get("address") or "").strip(),
-                    ]
-                    loc_label = ", ".join(p for p in loc_parts if p)
-                    lat = loc.get("latitude")
-                    lng = loc.get("longitude")
-                    coords = f" (https://maps.google.com/?q={lat},{lng})" if lat is not None and lng is not None else ""
-                    text_body = f"La ubicación del evento es: {loc_label or 'ubicación compartida por GPS'}{coords}"
-                elif msg_type == "image":
-                    caption = ((msg.get("image") or {}).get("caption") or "").strip()
-                    if caption:
-                        text_body = caption
-                    else:
-                        _store_unattended_message(
-                            db,
-                            user=musician_user,
-                            channel=channel,
-                            from_phone=from_phone,
-                            client_name=client_name,
-                            text="📷 Foto",
-                            notice=TEXT_ONLY_REPLY,
-                        )
-                        processed_results.append({"type": "image_without_caption", "client_phone": from_phone})
-                        continue
-                elif msg_type == "interactive":
-                    interactive = msg.get("interactive") or {}
-                    btn_reply = interactive.get("button_reply") or interactive.get("list_reply") or {}
-                    text_body = (btn_reply.get("title") or "").strip() or None
-                    if not text_body:
-                        continue
-                elif msg_type == "button":
-                    text_body = ((msg.get("button") or {}).get("text") or "").strip() or None
-                    if not text_body:
-                        continue
-                elif msg_type in ("audio", "voice"):
-                    audio_obj = msg.get(msg_type) or {}
-                    text_body = (audio_obj.get("transcript") or "").strip() or None
-                    audio_b64 = audio_obj.get("data_base64")
-                    if not audio_b64 and audio_obj.get("id"):
-                        audio_b64, audio_mime = _download_whatsapp_audio_base64(
-                            str(audio_obj["id"]),
-                            access_token,
-                        )
-                    if not text_body and not audio_b64:
-                        _store_unattended_message(
-                            db,
-                            user=musician_user,
-                            channel=channel,
-                            from_phone=from_phone,
-                            client_name=client_name,
-                            text="🎤 Audio que no se pudo escuchar",
-                            media_type="audio",
-                            notice=AUDIO_UNAVAILABLE_REPLY,
-                        )
-                        processed_results.append({"type": "audio_unavailable", "client_phone": from_phone})
-                        continue
-                elif msg_type in UNSUPPORTED_MESSAGE_LABELS:
-                    _store_unattended_message(
-                        db,
-                        user=musician_user,
-                        channel=channel,
-                        from_phone=from_phone,
-                        client_name=client_name,
-                        text=((msg.get(msg_type) or {}).get("caption") or "").strip()
-                        if isinstance(msg.get(msg_type), dict) and (msg.get(msg_type) or {}).get("caption")
-                        else UNSUPPORTED_MESSAGE_LABELS[msg_type],
-                        notice=TEXT_ONLY_REPLY if msg_type != "sticker" else None,
-                    )
-                    processed_results.append({"type": "unsupported_message", "client_phone": from_phone})
-                    continue
-                else:
-                    # Reacciones y avisos del sistema: no son un mensaje que responder.
-                    continue
-
-                # Marcar como leído (✓✓) y mostrar indicador "escribiendo..." solo si corresponde responder.
-                wa_message_id = str(msg.get("id") or "").strip()
-                if (
-                    access_token
-                    and wa_message_id
-                    and _can_auto_interact_whatsapp(db, musician_user, channel, from_phone)
-                ):
-                    send_typing_indicator(
-                        phone_number_id=phone_number_id,
-                        access_token=access_token,
-                        message_id=wa_message_id,
-                    )
-
-                # El agrupado de ráfagas programa una tarea asyncio para después de responder a Meta. Este código
-                # corre en un hilo del threadpool, sin event loop: `create_task` fallaba, el cliente veía
-                # "escribiendo..." y nunca recibía respuesta. Además, Cloud Run limita la CPU tras responder.
-                # Solo se agrupa si de verdad hay un loop corriendo; si no, se contesta en esta misma petición.
-                debounce_secs = float(getattr(settings, "WHATSAPP_DEBOUNCE_SECONDS", 0.0) or 0.0)
-                if debounce_secs > 0 and not audio_b64 and text_body and _has_running_event_loop():
-                    buffered_count = enqueue_whatsapp_burst(
-                        key=(phone_number_id, from_phone),
-                        text=text_body,
-                        meta={
-                            "user_id": musician_user.id,
-                            "phone_number_id": phone_number_id,
-                            "from_phone": from_phone,
-                            "client_name": client_name,
-                        },
-                        on_flush=_process_debounced_whatsapp_burst,
-                        debounce_seconds=debounce_secs,
-                        max_wait_seconds=float(
-                            getattr(settings, "WHATSAPP_DEBOUNCE_MAX_WAIT_SECONDS", 10.0) or 10.0
-                        ),
-                    )
-                    processed_results.append(
-                        {
-                            "type": "message_buffered",
-                            "client_phone": from_phone,
-                            "buffered_count": buffered_count,
-                        }
-                    )
-                    continue
-
+                message_id = str(msg.get("id") or "").strip()
                 try:
-                    turn_res = process_assistant_turn(
+                    _receive_whatsapp_message(
                         db,
-                        user=musician_user,
-                        channel_type="whatsapp",
-                        message_text=text_body,
-                        audio_base64=audio_b64,
-                        audio_mime_type=audio_mime,
-                        client_phone=from_phone,
-                        client_name=client_name,
-                    )
-                except AssistantQuotaExceeded:
-                    # Sin cupo para transcribir: se pide al cliente que escriba (no cuesta modelo).
-                    _store_unattended_message(
-                        db,
-                        user=musician_user,
+                        musician_user=musician_user,
                         channel=channel,
+                        access_token=access_token,
+                        msg=msg,
                         from_phone=from_phone,
-                        client_name=client_name,
-                        text="🎤 Audio que no se pudo escuchar",
-                        media_type="audio",
-                        notice=AUDIO_UNAVAILABLE_REPLY,
+                        client_name=contacts_map.get(from_phone) or "Cliente WhatsApp",
+                        processed_results=processed_results,
+                        jobs=jobs,
                     )
-                    processed_results.append({"type": "audio_quota_exceeded", "client_phone": from_phone})
-                    continue
+                    if not any(job.message_id == message_id for job in jobs if job.audio_base64):
+                        finish_whatsapp_message(db, message_id)
+                        db.commit()
                 except Exception:
-                    # Un mensaje con error no debe tumbar el webhook: Meta lo reintentaría sin parar.
-                    logger.exception("Falló el procesamiento de un mensaje de WhatsApp.")
+                    # Meta recibe un error y lo reenvía: el mensaje no se pierde.
                     db.rollback()
-                    _keep_failed_message(
-                        db, musician_user.id, from_phone, client_name, text_body or "🎤 Audio que no se pudo escuchar"
-                    )
-                    continue
-                reply_text = turn_res.get("reply")
-                conversation_obj = turn_res["conversation"]
-                sent_ok = _finish_whatsapp_turn(
-                    db, user=musician_user, channel=channel, turn_res=turn_res, from_phone=from_phone
-                )
-                # Sin contenido del mensaje ni teléfono del cliente: solo lo necesario para saber qué pasó.
-                logger.info(
-                    "WhatsApp entrante procesado: phone_number_id=%s tipo=%s estado_conversacion=%s motivo=%s respuesta=%s "
-                    "token=%s enviada=%s",
-                    phone_number_id,
-                    msg_type,
-                    conversation_obj.status,
-                    getattr(conversation_obj, "escalation_reason", None),
-                    "sí" if reply_text else "no",
-                    "sí" if access_token else "no",
-                    sent_ok,
-                )
-                link_obj = turn_res.get("booking_link")
-                processed_results.append(
-                    {
-                        "type": "message_processed",
-                        "conversation_id": str(turn_res["conversation"].id),
-                        "status": turn_res["conversation"].status,
-                        "reply": reply_text,
-                        "booking_link_token": link_obj.token if link_obj else None,
-                    }
-                )
+                    release_whatsapp_message(db, message_id)
+                    raise
 
-    return {"status": "ok", "processed": processed_results}
+    return processed_results, jobs, in_progress
+
+
+def _receive_whatsapp_message(
+    db: Session,
+    *,
+    musician_user: User,
+    channel: MusicianWhatsAppChannel,
+    access_token: str | None,
+    msg: dict[str, Any],
+    from_phone: str,
+    client_name: str,
+    processed_results: list[dict[str, Any]],
+    jobs: list[ChatJob],
+) -> None:
+    """Guarda en su cola un mensaje del cliente, o deja listo su audio para atenderlo."""
+    # Si el mensaje viene marcado como enviado por el mismo número del negocio, pausar bot
+    if msg.get("from_me") is True:
+        # Mismo trato que un eco: lo escribió el músico desde su celular.
+        result = _handle_musician_echo(
+            db, musician_user, channel, {**msg, "to": msg.get("to") or from_phone}
+        )
+        if result:
+            processed_results.append(result)
+        return
+
+    msg_type = msg.get("type")
+    text_body: str | None = None
+    audio_b64: str | None = None
+    audio_mime = "audio/ogg"
+
+    if msg_type == "text":
+        text_body = ((msg.get("text") or {}).get("body") or "").strip()
+    elif msg_type == "location":
+        loc = msg.get("location") or {}
+        loc_parts = [
+            str(loc.get("name") or "").strip(),
+            str(loc.get("address") or "").strip(),
+        ]
+        loc_label = ", ".join(p for p in loc_parts if p)
+        lat = loc.get("latitude")
+        lng = loc.get("longitude")
+        coords = f" (https://maps.google.com/?q={lat},{lng})" if lat is not None and lng is not None else ""
+        text_body = f"La ubicación del evento es: {loc_label or 'ubicación compartida por GPS'}{coords}"
+    elif msg_type == "image":
+        caption = ((msg.get("image") or {}).get("caption") or "").strip()
+        if caption:
+            text_body = caption
+        else:
+            _store_unattended_message(
+                db,
+                user=musician_user,
+                channel=channel,
+                from_phone=from_phone,
+                client_name=client_name,
+                text="📷 Foto",
+                notice=TEXT_ONLY_REPLY,
+            )
+            processed_results.append({"type": "image_without_caption", "client_phone": from_phone})
+            return
+    elif msg_type == "interactive":
+        interactive = msg.get("interactive") or {}
+        btn_reply = interactive.get("button_reply") or interactive.get("list_reply") or {}
+        text_body = (btn_reply.get("title") or "").strip() or None
+        if not text_body:
+            return
+    elif msg_type == "button":
+        text_body = ((msg.get("button") or {}).get("text") or "").strip() or None
+        if not text_body:
+            return
+    elif msg_type in ("audio", "voice"):
+        audio_obj = msg.get(msg_type) or {}
+        text_body = (audio_obj.get("transcript") or "").strip() or None
+        audio_b64 = audio_obj.get("data_base64")
+        if not audio_b64 and audio_obj.get("id"):
+            audio_b64, audio_mime = _download_whatsapp_audio_base64(
+                str(audio_obj["id"]),
+                access_token,
+            )
+        if not text_body and not audio_b64:
+            _store_unattended_message(
+                db,
+                user=musician_user,
+                channel=channel,
+                from_phone=from_phone,
+                client_name=client_name,
+                text="🎤 Audio que no se pudo escuchar",
+                media_type="audio",
+                notice=AUDIO_UNAVAILABLE_REPLY,
+            )
+            processed_results.append({"type": "audio_unavailable", "client_phone": from_phone})
+            return
+    elif msg_type in UNSUPPORTED_MESSAGE_LABELS:
+        _store_unattended_message(
+            db,
+            user=musician_user,
+            channel=channel,
+            from_phone=from_phone,
+            client_name=client_name,
+            text=((msg.get(msg_type) or {}).get("caption") or "").strip()
+            if isinstance(msg.get(msg_type), dict) and (msg.get(msg_type) or {}).get("caption")
+            else UNSUPPORTED_MESSAGE_LABELS[msg_type],
+            notice=TEXT_ONLY_REPLY if msg_type != "sticker" else None,
+        )
+        processed_results.append({"type": "unsupported_message", "client_phone": from_phone})
+        return
+    else:
+        # Reacciones y avisos del sistema: no son un mensaje que responder.
+        return
+
+    wa_message_id = str(msg.get("id") or "").strip()
+    if audio_b64:
+        jobs.append(ChatJob(musician_user.id, from_phone, client_name, text_body, audio_b64, audio_mime, wa_message_id))
+    else:
+        # El mensaje queda guardado y se atiende al terminar la espera, junto con los que envíe enseguida.
+        finish_whatsapp_message(db, wa_message_id)
+        whatsapp_queue.enqueue(
+            db, user_id=musician_user.id, client_phone=from_phone, client_name=client_name, body=text_body
+        )
+        jobs.append(ChatJob(musician_user.id, from_phone, client_name))
+
+    # Marcar como leído (✓✓) y mostrar indicador "escribiendo..." solo si corresponde responder.
+    if (
+        access_token
+        and wa_message_id
+        and _can_auto_interact_whatsapp(db, musician_user, channel, from_phone)
+    ):
+        send_typing_indicator(
+            phone_number_id=channel.phone_number_id,
+            access_token=access_token,
+            message_id=wa_message_id,
+        )
+
+
+def _attend_audio(db: Session, job: ChatJob) -> dict[str, Any]:
+    user = db.get(User, job.user_id)
+    channel = get_or_create_whatsapp_channel(db, user)
+    try:
+        turn_res = process_assistant_turn(
+            db,
+            user=user,
+            channel_type="whatsapp",
+            message_text=job.text,
+            audio_base64=job.audio_base64,
+            audio_mime_type=job.audio_mime,
+            client_phone=job.client_phone,
+            client_name=job.client_name,
+        )
+    except AssistantQuotaExceeded:
+        # Sin cupo para transcribir: se pide al cliente que escriba (no cuesta modelo).
+        _store_unattended_message(
+            db,
+            user=user,
+            channel=channel,
+            from_phone=job.client_phone,
+            client_name=job.client_name,
+            text="🎤 Audio que no se pudo escuchar",
+            media_type="audio",
+            notice=AUDIO_UNAVAILABLE_REPLY,
+        )
+        return {"type": "audio_quota_exceeded", "client_phone": job.client_phone}
+    return _deliver_turn(db, user, channel, turn_res, job.client_phone)
+
+
+def _attend_text(db: Session, job: ChatJob, queued: whatsapp_queue.QueuedTurn) -> dict[str, Any]:
+    user = db.get(User, job.user_id)
+    channel = get_or_create_whatsapp_channel(db, user)
+    turn_res = process_assistant_turn(
+        db,
+        user=user,
+        channel_type="whatsapp",
+        message_text=queued.text,
+        client_phone=job.client_phone,
+        client_name=queued.client_name,
+    )
+    return _deliver_turn(db, user, channel, turn_res, job.client_phone)
+
+
+def _deliver_turn(
+    db: Session, user: User, channel: MusicianWhatsAppChannel, turn_res: dict[str, Any], client_phone: str
+) -> dict[str, Any]:
+    sent_ok = _finish_whatsapp_turn(db, user=user, channel=channel, turn_res=turn_res, from_phone=client_phone)
+    conversation = turn_res["conversation"]
+    reply_text = turn_res.get("reply")
+    link_obj = turn_res.get("booking_link")
+    # Sin contenido del mensaje ni teléfono del cliente: solo lo necesario para saber qué pasó.
+    logger.info(
+        "WhatsApp entrante procesado: phone_number_id=%s estado_conversacion=%s motivo=%s respuesta=%s enviada=%s",
+        channel.phone_number_id,
+        conversation.status,
+        conversation.escalation_reason,
+        "sí" if reply_text else "no",
+        sent_ok,
+    )
+    return {
+        "type": "message_processed",
+        "conversation_id": str(conversation.id),
+        "status": conversation.status,
+        "reply": reply_text,
+        "booking_link_token": link_obj.token if link_obj else None,
+    }
+
+
+def _attend_safely(db: Session, job: ChatJob, attend: Any, text: str) -> list[dict[str, Any]]:
+    """Un mensaje con error no debe tumbar el webhook (Meta lo reintentaría sin parar) ni perderse."""
+    started = datetime.utcnow()
+    try:
+        return [attend()]
+    except Exception:
+        logger.exception("Falló el procesamiento de un mensaje de WhatsApp.")
+        db.rollback()
+        _keep_failed_message(db, job.user_id, job.client_phone, job.client_name, text, since=started)
+        return []
+
+
+def _attend_chat(db: Session, job: ChatJob) -> list[dict[str, Any]] | None:
+    """Atiende un chat, un turno a la vez. None si otra petición lo está atendiendo."""
+    chat = {"user_id": job.user_id, "client_phone": job.client_phone}
+    quiet = settings.WHATSAPP_DEBOUNCE_SECONDS
+    max_wait = max(quiet, settings.WHATSAPP_DEBOUNCE_MAX_WAIT_SECONDS)
+    results: list[dict[str, Any]] = []
+    audio_pending = bool(job.audio_base64)
+
+    def has_work() -> bool:
+        return audio_pending or whatsapp_queue.has_ready_messages(db, quiet=quiet, max_wait=max_wait, **chat)
+
+    while has_work():
+        if not whatsapp_queue.try_lock_chat(db, **chat):
+            return results or None
+        try:
+            db.expire_all()  # otro turno pudo cambiar el chat mientras se esperaba
+            if audio_pending:
+                audio_pending = False
+                results += _attend_safely(
+                    db, job, lambda: _attend_audio(db, job), job.text or "🎤 Audio que no se pudo escuchar"
+                )
+            while whatsapp_queue.has_ready_messages(db, quiet=quiet, max_wait=max_wait, **chat):
+                queued = whatsapp_queue.take_messages(db, **chat)
+                if queued is None:
+                    break
+                whatsapp_queue.renew_chat(db, **chat)
+                db.expire_all()
+                results += _attend_safely(db, job, lambda q=queued: _attend_text(db, job, q), queued.text)
+        finally:
+            db.rollback()
+            whatsapp_queue.unlock_chat(db, **chat)
+        # Se vuelve a mirar: algo pudo quedar listo justo antes de soltar el chat.
+    return results
+
+
+async def _attend_jobs(db: Session, jobs: list[ChatJob]) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    # Varios mensajes del mismo chat en una sola entrega se atienden una vez.
+    unique = list({(j.user_id, j.client_phone, j.message_id): j for j in jobs}.values())
+    if any(not j.audio_base64 for j in unique) and settings.WHATSAPP_DEBOUNCE_SECONDS > 0:
+        await asyncio.sleep(settings.WHATSAPP_DEBOUNCE_SECONDS + 0.05)
+    for job in unique:
+        attended = await run_in_threadpool(_attend_chat, db, job)
+        # Un audio no está en la cola: si el chat está ocupado, espera su turno.
+        for _ in range(AUDIO_TURN_WAIT_SECONDS if job.audio_base64 else 0):
+            if attended is not None:
+                break
+            await asyncio.sleep(1)
+            attended = await run_in_threadpool(_attend_chat, db, job)
+        if attended is None and job.audio_base64:
+            await run_in_threadpool(
+                _keep_failed_message, db, job.user_id, job.client_phone, job.client_name, "🎤 Audio que no se pudo escuchar"
+            )
+        if job.message_id:
+            await run_in_threadpool(_finish_message, db, job.message_id)
+        results += attended or []
+    return results
+
+
+def _finish_message(db: Session, message_id: str) -> None:
+    finish_whatsapp_message(db, message_id)
+    db.commit()
+
+
+def _handle_failed_deliveries(
+    db: Session, user: User, channel: MusicianWhatsAppChannel, statuses: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Meta aceptó el mensaje y después avisó que no pudo entregarlo: el chat se marca y se avisa al músico."""
+    results: list[dict[str, Any]] = []
+    for item in statuses:
+        if item.get("status") != "failed":
+            continue
+        phone = str(item.get("recipient_id") or "").strip()
+        wa_id = str(item.get("id") or "").strip()
+        conversation = mark_undelivered(db, user_id=user.id, client_phone=phone, wa_id=wa_id)
+        if conversation is None:
+            db.commit()
+            continue
+        detail = next((e for e in item.get("errors") or [] if isinstance(e, dict)), {})
+        info = detail.get("error_data") if isinstance(detail.get("error_data"), dict) else {}
+        error = WhatsAppSendError(
+            code=str(detail.get("code") or "") or None,
+            message=str(info.get("details") or detail.get("message") or detail.get("title") or "")[:300],
+        )
+        record_send_result(db, user=user, channel=channel, ok=False, error=error, link=assistant_chat_link(conversation))
+        db.commit()
+        results.append({"type": "delivery_failed", "conversation_id": str(conversation.id)})
+    return results

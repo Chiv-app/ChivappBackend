@@ -160,7 +160,7 @@ def test_the_leader_cannot_convoke_a_member_who_has_not_accepted(client: TestCli
     target, _ = _musician(db_session)
     cuser = User(
         email=f"c_{uuid.uuid4().hex[:8]}@test.com",
-        fullname="Contratante",
+        fullname="Cliente",
         role=UserRole.contractor,
         is_active=True,
         is_verified=True,

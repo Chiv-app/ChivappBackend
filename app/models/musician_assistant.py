@@ -6,6 +6,7 @@ from sqlalchemy import (
     Column,
     Float,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -120,6 +121,20 @@ class MusicianWhatsAppChannel(Base):
     updated_at = Column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     user = relationship("User")
+
+
+class WhatsAppPendingMessage(Base):
+    """Mensaje de un cliente que espera unos segundos para atenderse junto con los que envíe enseguida."""
+
+    __tablename__ = "whatsapp_pending_message"
+    __table_args__ = (Index("ix_whatsapp_pending_message_chat", "user_id", "client_phone"),)
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
+    client_phone = Column(String(40), nullable=False)
+    client_name = Column(String(120), nullable=False)
+    body = Column(Text, nullable=False)
+    created_at = Column(UTCDateTime, nullable=False, server_default=text("clock_timestamp()"))
 
 
 class AssistantUsageCounter(Base):

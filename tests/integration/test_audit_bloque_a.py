@@ -425,7 +425,7 @@ def test_admin_endpoints_with_fresh_session_and_settle_refund_and_block_unresolv
             musician_id=musician.id,
             event_date=now_peru().date() - timedelta(days=1),
             start_time=time(20, 0),
-            location_address="Av. Disputa 100",
+            location_address="Av. Reclamo 100",
             event_type="Boda",
             status=BookingStatus.completed,
             price_agreed=Decimal("1000.00"),

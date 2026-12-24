@@ -41,8 +41,25 @@ _LAST_SEND_ERROR: contextvars.ContextVar[WhatsAppSendError | None] = contextvars
 )
 
 
+# Id que Meta le dio al último mensaje aceptado: con él avisa después si no pudo entregarlo.
+_LAST_SENT_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar("whatsapp_last_sent_id", default=None)
+
+
 def reset_send_error() -> None:
     _LAST_SEND_ERROR.set(None)
+    _LAST_SENT_ID.set(None)
+
+
+def last_sent_ids() -> list[str]:
+    sent_id = _LAST_SENT_ID.get()
+    return [sent_id] if sent_id else []
+
+
+def _parse_sent_id(resp: httpx.Response) -> str | None:
+    try:
+        return str(resp.json()["messages"][0]["id"])[:200] or None
+    except Exception:
+        return None
 
 
 def last_send_error() -> WhatsAppSendError | None:
@@ -97,6 +114,7 @@ def _post_whatsapp_payload(
                 _LAST_SEND_ERROR.set(_parse_send_error(resp))
                 return False
             _LAST_SEND_ERROR.set(None)
+            _LAST_SENT_ID.set(_parse_sent_id(resp))
             return True
     except Exception as exc:
         logger.warning("Fallo enviando mensaje a WhatsApp Cloud API: %s", exc)

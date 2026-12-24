@@ -35,6 +35,13 @@ class TransitionRule:
         self.allowed_roles = allowed_roles
         self.error_message = error_message
 
+# Cotización enviada y todavía sin pagar: el cliente puede editarla o rechazarla aunque ya haya aceptado el acuerdo.
+UNPAID_QUOTE_STATUSES = [
+    BookingStatus.accepted,
+    BookingStatus.contract_pending,
+    BookingStatus.contract_signed,
+]
+
 # We define the valid "from" statuses for each logical action a user can take.
 # Instead of hardcoding `if booking.status not in (...)` in every endpoint.
 ACTION_RULES: Dict[BookingAction, TransitionRule] = {
@@ -54,14 +61,14 @@ ACTION_RULES: Dict[BookingAction, TransitionRule] = {
         error_message="Solo puedes cotizar solicitudes pendientes o actualizar cotizaciones aún no aceptadas"
     ),
     BookingAction.REJECT_QUOTE: TransitionRule(
-        from_statuses=[BookingStatus.accepted],
+        from_statuses=UNPAID_QUOTE_STATUSES,
         allowed_roles=[UserRole.contractor],
-        error_message="Solo puedes rechazar cotizaciones en estado 'accepted'"
+        error_message="Solo puedes rechazar una cotización que todavía no pagaste"
     ),
     BookingAction.REOPEN_QUOTE: TransitionRule(
-        from_statuses=[BookingStatus.accepted, BookingStatus.contract_pending],
+        from_statuses=UNPAID_QUOTE_STATUSES,
         allowed_roles=[UserRole.contractor],
-        error_message="Solo puedes editar y reabrir cotizacion en estados accepted o contract_pending"
+        error_message="Solo puedes editar la solicitud mientras no la hayas pagado"
     ),
     BookingAction.ACCEPT_QUOTE: TransitionRule(
         from_statuses=[BookingStatus.accepted],
@@ -167,7 +174,7 @@ ACTION_RULES: Dict[BookingAction, TransitionRule] = {
             BookingStatus.completed
         ],
         allowed_roles=[UserRole.musician],
-        error_message="Solo puedes responder una queja si la reserva ya inicio o termino"
+        error_message="Solo puedes responder un reclamo si la reserva ya empezó o terminó"
     )
 }
 

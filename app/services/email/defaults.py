@@ -283,7 +283,7 @@ Revisa la solicitud y envía tu cotización aquí:
     {
         "slug": "profile_approved",
         "name": "Perfil verificado y aprobado",
-        "description": "Se envía al usuario cuando su perfil de músico o contratista es aprobado por el administrador.",
+        "description": "Se envía al usuario cuando su perfil de músico o cliente es aprobado por el administrador.",
         "subject": "¡Felicidades {{user_name}}! Tu perfil ha sido verificado en {{app_name}}",
         "available_variables": [
             "user_name",
@@ -434,7 +434,7 @@ Revisa tu perfil aquí:
     {
         "slug": "booking_quoted",
         "name": "Cotización recibida",
-        "description": "Se envía al contratista cuando el músico responde su solicitud con una cotización.",
+        "description": "Se envía al cliente cuando el músico responde su solicitud con una cotización.",
         "subject": "¡{{musician_name}} te ha enviado una cotización en {{app_name}}!",
         "available_variables": [
             "contractor_name",
@@ -497,14 +497,14 @@ Déjanos tu reseña aquí:
     {
         "slug": "booking_confirmed_musician",
         "name": "Reserva confirmada (Músico)",
-        "description": "Se envía al músico cuando el contratista realiza el pago y se confirma la reserva.",
+        "description": "Se envía al músico cuando el cliente realiza el pago y se confirma la reserva.",
         "subject": "¡Reserva confirmada! {{event_type}}",
         "available_variables": ["musician_name", "event_type", "app_name", "action_url"],
         "html_body": build_email_layout(
             category_badge="Confirmado",
             title="¡Tienes un nuevo evento confirmado!",
             greeting="Hola {{musician_name}}",
-            lead_text="El contratista ha completado el pago total para tu evento de {{event_type}}. ¡La reserva está oficialmente confirmada!",
+            lead_text="El cliente ha completado el pago total para tu evento de {{event_type}}. ¡La reserva está oficialmente confirmada!",
             body_extra_html="<p>Puedes revisar los detalles del evento, ubicación y horario desde tu panel.</p>",
             cta_label="Ver evento",
             cta_url="{{action_url}}",
@@ -512,7 +512,7 @@ Déjanos tu reseña aquí:
         "text_body": """
 Hola {{musician_name}},
 
-El contratista ha completado el pago para tu evento de {{event_type}}. ¡La reserva está confirmada!
+El cliente ha completado el pago para tu evento de {{event_type}}. ¡La reserva está confirmada!
 
 Revisa los detalles aquí:
 {{action_url}}
@@ -520,8 +520,8 @@ Revisa los detalles aquí:
     },
     {
         "slug": "booking_confirmed_contractor",
-        "name": "Reserva confirmada (Contratista)",
-        "description": "Se envía al contratista después de realizar el pago total.",
+        "name": "Reserva confirmada (Cliente)",
+        "description": "Se envía al cliente después de realizar el pago total.",
         "subject": "Pago exitoso - Reserva confirmada",
         "available_variables": ["contractor_name", "event_type", "app_name", "action_url"],
         "html_body": build_email_layout(
@@ -564,7 +564,7 @@ Hola {{leader_name}},
     {
         "slug": "booking_quote_updated",
         "name": "Cotización de reserva actualizada",
-        "description": "Se envía al contratista cuando el músico actualiza la cotización.",
+        "description": "Se envía al cliente cuando el músico actualiza la cotización.",
         "subject": "¡{{musician_name}} ha actualizado la cotización en {{app_name}}!",
         "available_variables": ["contractor_name", "musician_name", "app_name", "event_type", "price", "action_url"],
         "html_body": build_email_layout(
@@ -590,7 +590,7 @@ Revisa la cotización y confirma tu reserva aquí:
     {
         "slug": "booking_quote_accepted",
         "name": "Cotización de reserva aceptada",
-        "description": "Se envía al músico cuando el contratista acepta la cotización.",
+        "description": "Se envía al músico cuando el cliente acepta la cotización.",
         "subject": "¡{{contractor_name}} ha aceptado tu cotización en {{app_name}}!",
         "available_variables": ["musician_name", "contractor_name", "app_name", "event_type", "price", "action_url"],
         "html_body": build_email_layout(
@@ -598,7 +598,7 @@ Revisa la cotización y confirma tu reserva aquí:
             title="¡Cotización aceptada!",
             greeting="Hola {{musician_name}},",
             lead_text="<strong>{{contractor_name}}</strong> ha aceptado tu cotización para el evento <strong>{{event_type}}</strong> por S/ {{price}}.",
-            body_extra_html="<p>El contratista está procediendo con el pago.</p>",
+            body_extra_html="<p>El cliente está procediendo con el pago.</p>",
             cta_label="Ver reserva",
             cta_url="{{action_url}}",
         ),
@@ -613,8 +613,8 @@ Ver detalles:
     },
     {
         "slug": "payment_validated_contractor",
-        "name": "Pago exitoso (Contratista)",
-        "description": "Se envía al contratista después de procesar su pago.",
+        "name": "Pago exitoso (Cliente)",
+        "description": "Se envía al cliente después de procesar su pago.",
         "subject": "Pago exitoso - Reserva confirmada",
         "available_variables": ["contractor_name", "event_type", "app_name", "action_url"],
         "html_body": build_email_layout(
@@ -657,7 +657,7 @@ Ver detalles:
     {
         "slug": "payment_rejected",
         "name": "Pago rechazado",
-        "description": "Se envía al contratista cuando falla el pago.",
+        "description": "Se envía al cliente cuando falla el pago.",
         "subject": "Problema con tu pago de reserva - {{event_type}}",
         "available_variables": ["user_name", "event_type", "app_name", "action_url"],
         "html_body": build_email_layout(
@@ -850,7 +850,7 @@ Si fuiste tú, no tienes que hacer nada. Si no reconoces este cambio, cambia tu 
     {
         "slug": "booking_refund_sent",
         "name": "Reembolso enviado",
-        "description": "Se envía al contratante cuando Chivapp le transfirió el reembolso de una reserva cancelada.",
+        "description": "Se envía al cliente cuando Chivapp le transfirió el reembolso de una reserva cancelada.",
         "subject": "Te enviamos tu reembolso de S/ {{amount}}",
         "available_variables": ["user_name", "amount", "reference", "event_type", "app_name", "action_url"],
         "html_body": build_email_layout(

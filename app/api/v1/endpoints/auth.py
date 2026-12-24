@@ -8,7 +8,7 @@ from uuid import UUID
 logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
 from app.api import deps
@@ -193,6 +193,13 @@ def _clear_auth_cookie(response: Response) -> None:
     )
 
 
+def _session_ended(detail: str) -> JSONResponse:
+    """401 que sí borra las cookies: al lanzar HTTPException se perderían los encabezados y `/login` rebotaría."""
+    ended = JSONResponse(status_code=401, content={"detail": detail})
+    _clear_auth_cookie(ended)
+    return ended
+
+
 def _set_oauth_pending_cookie(response: Response, token: str) -> None:
     response.set_cookie(
         key=OAUTH_PENDING_COOKIE,
@@ -351,7 +358,7 @@ def _link_oauth_account(
             )
 
     if same_verified_email and user.role == UserRole.contractor:
-        user.is_verified = True
+        user.enable_account()
 
     other_provider = (
         db.query(OAuthAccount)
@@ -457,6 +464,18 @@ def _client_ip(request: Request) -> str:
     return get_client_ip(request)
 
 
+def _ask_email_code(db: Session, user: User) -> JSONResponse:
+    """El correo ya tiene reservas de invitado: se envía un código antes de crear la contraseña."""
+    detail = "Este correo ya tiene una reserva en Chivapp. Escribe el código que te enviamos para crear tu contraseña."
+    try:
+        generate_and_send_login_otp(db, user)
+    except HTTPException as exc:
+        if exc.status_code != 429:
+            raise
+        detail = f"{exc.detail} Si ya tienes un código, escríbelo aquí."
+    return JSONResponse(status_code=409, content={"detail": detail, "code": "email_code_required"})
+
+
 @router.post("/register", response_model=UserOut, status_code=201)
 @limiter.limit(settings.RATE_LIMIT_REGISTER)
 def register_user(
@@ -492,6 +511,14 @@ def register_user(
     )
 
     if can_claim_draft_contractor:
+        # Conocer el correo no basta: hay que estar en la sesión de esa persona o tener el código que le llega.
+        current = _optional_user(request, db)
+        if current is None or current.id != existing_by_email.id:
+            if not (payload.otp or "").strip():
+                return _ask_email_code(db, existing_by_email)
+            verify_login_otp_or_raise(
+                db, existing_by_email, payload.otp, client_ip=_client_ip(request)
+            )
         email = raw_email
         phone = assert_phone_unique(
             db, payload.phone, exclude_user_id=existing_by_email.id
@@ -551,46 +578,11 @@ def register_user(
         _create_role_profile(db, user)
         db.flush()
 
-    # Si el contratista tenía reservas en borrador creadas por un músico con su celular (@guest.local),
-    # vincularlas automáticamente a su nueva cuenta y conservar datos de borrador faltantes.
-    if user.role == UserRole.contractor and phone:
-        target_profile = (
-            db.query(ContractorProfile)
-            .filter(ContractorProfile.user_id == user.id)
-            .first()
-        )
-        if target_profile:
-            guest_users = (
-                db.query(User)
-                .filter(
-                    User.id != user.id,
-                    User.role == UserRole.contractor,
-                    User.email.like("%@guest.local"),
-                    User.phone == phone,
-                )
-                .all()
-            )
-            for g_user in guest_users:
-                g_prof = (
-                    db.query(ContractorProfile)
-                    .filter(ContractorProfile.user_id == g_user.id)
-                    .first()
-                )
-                if g_prof:
-                    if g_prof.city and not target_profile.city:
-                        target_profile.city = g_prof.city
-                    if g_prof.address and not target_profile.address:
-                        target_profile.address = g_prof.address
-                    if g_prof.document_type and not target_profile.document_type:
-                        target_profile.document_type = g_prof.document_type
-                    db.query(Booking).filter(Booking.contractor_id == g_prof.id).update(
-                        {Booking.contractor_id: target_profile.id},
-                        synchronize_session=False,
-                    )
-            db.flush()
-
+    # Las reservas que un músico creó para un cliente sin correo se vinculan solo desde su enlace de acceso:
+    # escribir un celular no demuestra que sea de uno.
     send_welcome_email(db, user)
-    send_email_verification(db, user)
+    if user.email_verified_at is None:
+        send_email_verification(db, user)
     _issue_login(response, user)
     _set_registration_proof_cookie(response, user)
     db.commit()
@@ -984,20 +976,16 @@ def refresh_session(
     raw = request.cookies.get(REFRESH_TOKEN_COOKIE)
     payload = decode_signed_state(raw, REFRESH_TOKEN_TYP) if raw else None
     if not payload or not payload.get("sub"):
-        _clear_auth_cookie(response)
-        raise HTTPException(status_code=401, detail="Sesión expirada. Inicia sesión nuevamente.")
+        return _session_ended("Sesión expirada. Inicia sesión nuevamente.")
     try:
         user_id = UUID(str(payload["sub"]))
     except (ValueError, TypeError):
-        _clear_auth_cookie(response)
-        raise HTTPException(status_code=401, detail="Sesión inválida.")
+        return _session_ended("Sesión inválida.")
     user = db.get(User, user_id)
     if not user or not user.is_active:
-        _clear_auth_cookie(response)
-        raise HTTPException(status_code=401, detail="Sesión expirada.")
+        return _session_ended("Sesión expirada.")
     if int(payload.get("ver", -1)) != int(user.token_version or 0):
-        _clear_auth_cookie(response)
-        raise HTTPException(status_code=401, detail="Sesión revocada.")
+        return _session_ended("Sesión revocada.")
     _issue_login(response, user)
     db.commit()
     return {"message": "Sesión renovada"}
@@ -1407,7 +1395,7 @@ async def _oauth_callback(provider, request, code, state, error, db):
         if same_verified and not user.email_verified_at:
             user.email_verified_at = datetime.utcnow()
         if same_verified and user.role == UserRole.contractor and not user.is_verified:
-            user.is_verified = True
+            user.enable_account()
         redirect = _frontend_redirect(safe_redirect or _post_login_path(user))
         _issue_login(redirect, user)
         db.commit()
@@ -1442,7 +1430,7 @@ async def _oauth_callback(provider, request, code, state, error, db):
         if not user_by_email.email_verified_at:
             user_by_email.email_verified_at = datetime.utcnow()
         if user_by_email.role == UserRole.contractor and not user_by_email.is_verified:
-            user_by_email.is_verified = True
+            user_by_email.enable_account()
         # Invalida sesiones previas (p. ej. de una cuenta sombra creada por otro).
         _revoke_sessions(user_by_email)
         redirect = _frontend_redirect(safe_redirect or _post_login_path(user_by_email))
@@ -1605,7 +1593,7 @@ async def oauth_google_credential(
         if same_verified and not user.email_verified_at:
             user.email_verified_at = datetime.utcnow()
         if same_verified and user.role == UserRole.contractor and not user.is_verified:
-            user.is_verified = True
+            user.enable_account()
         _issue_login(response, user)
         db.commit()
         return GoogleAuthResponse(

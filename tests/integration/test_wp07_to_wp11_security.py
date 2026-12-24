@@ -159,7 +159,7 @@ def test_wp08_privacy_redaction_and_signature_restriction(client: TestClient, db
         email=f"con_priv_{suffix}@test.com",
         password_hash=hash_password("Pass1234!"),
         role=UserRole.contractor,
-        fullname="Contratista Priv",
+        fullname="Cliente Priv",
         phone="944555666",
         is_verified=True,
         is_active=True,
@@ -178,7 +178,7 @@ def test_wp08_privacy_redaction_and_signature_restriction(client: TestClient, db
     )
     musician = MusicianProfile(
         user_id=musician_user.id,
-        stage_name=f"Artista Priv {suffix}",
+        stage_name=f"Músico Priv {suffix}",
         slug=f"artista-priv-{suffix}",
         status=ProfileStatus.published,
         availability_type=AvailabilityType.both,
@@ -329,7 +329,7 @@ def test_wp11_domain_separated_fernet_and_pdf_ip_escaping():
     pdf_bytes = render_contract_pdf_bytes(
         title="Contrato Seguro",
         body="<p>Cláusula única de prueba con longitud suficiente para generar PDF.</p>",
-        context={"{{nombre_artista}}": "Artista", "{{nombre_cliente}}": "Cliente"},
+        context={"{{nombre_artista}}": "Músico", "{{nombre_cliente}}": "Cliente"},
         signed_at=datetime.utcnow(),
         sign_ip='127.0.0.1"><script>alert(1)</script>',
     )

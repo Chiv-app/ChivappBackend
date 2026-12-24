@@ -14,6 +14,8 @@ class UserOut(BaseModel):
     profile_picture_url: str | None
     is_verified: bool
     is_active: bool = True
+    # El equipo de Chivapp retiró el acceso: solo un administrador lo devuelve.
+    access_revoked: bool = False
     is_email_verified: bool = False
     has_password: bool = False
     has_connected_calendar: bool = False
@@ -40,6 +42,7 @@ class UserOut(BaseModel):
                 "profile_picture_url": value.profile_picture_url,
                 "is_verified": bool(value.is_verified),
                 "is_active": True if getattr(value, "is_active", True) is None else bool(getattr(value, "is_active", True)),
+                "access_revoked": getattr(value, "access_revoked_at", None) is not None,
                 "is_email_verified": value.email_verified_at is not None,
                 "has_password": bool(value.password_hash),
                 "has_connected_calendar": bool(getattr(value, "google_calendar_refresh_token", None)),

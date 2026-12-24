@@ -72,7 +72,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--promote",
         action="store_true",
-        help="Permitir promover una cuenta existente de músico o contratista a admin",
+        help="Permitir promover una cuenta existente de músico o cliente a admin",
     )
 
     args = parser.parse_args(argv)

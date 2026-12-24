@@ -191,7 +191,7 @@ def test_fechas_que_no_se_pueden_proponer(flow):
     assert flow.propose(booking, days=1000).status_code == 400
     assert flow.propose(booking, days=25, end_time="18:00").status_code == 400
     res = flow.propose(booking, days=30, start="19:00")
-    assert res.status_code == 400 and "reserva activa" in res.json()["detail"]
+    assert res.status_code == 400 and "ya tiene una reserva" in res.json()["detail"]
     # Pegada a la otra sí entra, y moverse una hora no choca consigo misma.
     check = w.as_(w.client_user).get(
         f"/api/v1/bookings/{booking.id}/reschedule-check", params={"event_date": day(20), "start_time": "19:00"}
@@ -505,7 +505,7 @@ def test_el_contrato_lleva_constancia_sin_tocar_lo_firmado(flow):
     lines = date_change_certificate_lines(booking)
     text = " ".join(lines)
     original = (now_peru().date() + timedelta(days=20)).strftime("%d/%m/%Y")
-    assert "El cliente lo propuso" in text and "el artista lo aceptó" in text and f"original: {original}" in text
+    assert "El cliente lo propuso" in text and "el músico lo aceptó" in text and f"original: {original}" in text
     assert render_contract_pdf_bytes(title="C", body="<p>x</p>", context={}, addendum_lines=lines).startswith(b"%PDF")
 
 

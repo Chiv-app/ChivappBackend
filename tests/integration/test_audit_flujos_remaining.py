@@ -47,7 +47,7 @@ def _setup_users(db):
     )
     contractor_user = User(
         email="contractor_rem@test.com",
-        fullname="Contratista Rem",
+        fullname="Cliente Rem",
         phone="999111222",
         role=UserRole.contractor,
         is_active=True,
@@ -319,7 +319,7 @@ def test_bug_32_and_bug_33_member_payout_guards_and_location_history_order(clien
         musician_id=musician.id,
         contractor_id=contractor.id,
         rating=5,
-        comment="Excelente contratista",
+        comment="Excelente cliente",
     )
     zero_payout = BookingMemberPayout(
         booking_id=booking.id,
@@ -457,7 +457,7 @@ def test_bug2_03_booking_link_enforces_preset_fields_and_blocks_hijack(client, d
     _, _, musician, contractor_user, contractor = _setup_users(db_session)
     other_user = User(
         email="other_c@test.com",
-        fullname="Otro Contratista",
+        fullname="Otro Cliente",
         phone="999333444",
         role=UserRole.contractor,
         is_active=True,

@@ -3,7 +3,6 @@ from datetime import date, time
 from app.models.musician_availability import MusicianAvailability
 from app.services.availability_match import (
     matching_slots,
-    slot_covers,
     to_stored_day_of_week,
 )
 
@@ -25,15 +24,21 @@ def _slot(day_of_week: int, start: time, end: time) -> MusicianAvailability:
     return slot
 
 
-def test_slot_covers_inside_range():
+def test_a_slot_covers_its_start_but_not_its_end():
     slot = _slot(0, time(18, 0), time(23, 0))
-    assert slot_covers(slot, time(19, 30)) is True
+    sunday = date(2026, 8, 23)
+    assert matching_slots([slot], sunday, time(18, 0)) == [slot]
+    assert matching_slots([slot], sunday, time(23, 0)) == []
+    assert matching_slots([slot], sunday, time(17, 59)) == []
 
 
-def test_slot_covers_outside_range():
-    slot = _slot(0, time(18, 0), time(23, 0))
-    assert slot_covers(slot, time(23, 0)) is False
-    assert slot_covers(slot, time(17, 59)) is False
+def test_a_slot_past_midnight_also_covers_the_next_morning():
+    saturday_night = _slot(6, time(20, 0), time(2, 0))
+    saturday, sunday = date(2026, 8, 22), date(2026, 8, 23)
+    assert matching_slots([saturday_night], saturday, time(23, 30)) == [saturday_night]
+    assert matching_slots([saturday_night], sunday, time(1, 30)) == [saturday_night]
+    assert matching_slots([saturday_night], sunday, time(2, 0)) == []
+    assert matching_slots([saturday_night], saturday, time(1, 30)) == []
 
 
 def test_matching_slots_filters_by_day_only():

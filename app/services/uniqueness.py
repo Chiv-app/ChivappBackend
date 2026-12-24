@@ -254,7 +254,7 @@ def _stage_name_taken(
 
 def next_available_stage_name(db: Session, preferred: str | None) -> str:
     """Para borradores automáticos: evita choque sin fallar el registro."""
-    base = normalize_stage_name(preferred) or "Artista"
+    base = normalize_stage_name(preferred) or "Músico"
     if not _stage_name_taken(db, base):
         return base
     for suffix in range(2, 1000):
@@ -316,7 +316,7 @@ def assert_stage_name_unique(
     if not norm:
         return None
     if _stage_name_taken(db, norm, exclude_profile_id=exclude_profile_id):
-        raise HTTPException(400, "Ya existe un perfil con ese nombre de artista")
+        raise HTTPException(400, "Ya existe un perfil con ese nombre artístico")
     return norm
 
 

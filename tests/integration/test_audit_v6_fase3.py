@@ -237,7 +237,7 @@ def test_bug4_12_and_bug35_booking_link_get_and_reset_expiration(client, db_sess
     m_user, mp = _create_verified_musician(db_session, email="linkreset@example.com")
     c_user = User(
         email="clientreset@example.com",
-        fullname="Cliente Link",
+        fullname="Cliente Enlace",
         role=UserRole.contractor,
         password_hash=get_password_hash("ValidPass123!"),
         is_active=True,
@@ -530,7 +530,7 @@ def test_sec15_bug32_and_bug4_08_lifecycle_guards(client, db_session):
     m_user, mp = _create_verified_musician(db_session, email="guards3@example.com")
     c_user = User(
         email="c_guards3@example.com",
-        fullname="Contratista Guard",
+        fullname="Cliente Guard",
         role=UserRole.contractor,
         password_hash=get_password_hash("ValidPass123!"),
         is_active=True,

@@ -52,6 +52,22 @@ _CONSUME_SQL = text(
 )
 
 
+# Más que lo que tarda la petición más larga (espera de turno y respuesta a un audio).
+MESSAGE_LEASE_SECONDS = 180
+
+# count = 1: una petición lo está atendiendo; count = 2: ya está guardado o atendido.
+_CLAIM_SQL = text(
+    """
+    INSERT INTO assistant_usage_counter (key, count, updated_at)
+    VALUES (:key, 1, clock_timestamp())
+    ON CONFLICT (key) DO UPDATE SET updated_at = clock_timestamp()
+        WHERE assistant_usage_counter.count = 1
+          AND assistant_usage_counter.updated_at < clock_timestamp() - make_interval(secs => :lease)
+    RETURNING key
+    """
+)
+
+
 class AssistantQuotaExceeded(Exception):
     """No queda cupo para llamar al modelo. `kind` es "audio", "sim" o "ai"."""
 
@@ -294,11 +310,44 @@ def consume_embeddings(db: Session, n: int = 1) -> bool:
 
 
 def claim_whatsapp_message(db: Session, message_id: str) -> bool:
-    """True la primera vez que se ve este mensaje de WhatsApp; False si Meta lo reenvía."""
-    clean = (message_id or "").strip()
-    if not clean:
+    """True si este mensaje de WhatsApp le toca a esta petición; False si otra ya lo tomó.
+
+    Queda «en curso» hasta `finish_whatsapp_message`. Si la petición muere antes, un reenvío de Meta puede
+    tomarlo pasado `MESSAGE_LEASE_SECONDS`.
+    """
+    key = _message_key(message_id)
+    if key is None:
         return True
-    return _consume(db, f"wa_msg:{clean[:100]}", 1)
+    with Session(bind=db.get_bind()) as claim_session:
+        row = claim_session.execute(_CLAIM_SQL, {"key": key, "lease": MESSAGE_LEASE_SECONDS}).first()
+        claim_session.commit()
+    return row is not None
+
+
+def _message_key(message_id: str) -> str | None:
+    clean = (message_id or "").strip()
+    return f"wa_msg:{clean[:100]}" if clean else None
+
+
+def finish_whatsapp_message(db: Session, message_id: str) -> None:
+    """El mensaje ya está a salvo (guardado o atendido). No confirma: va en la misma transacción que lo guarda."""
+    db.execute(
+        text("UPDATE assistant_usage_counter SET count = 2, updated_at = clock_timestamp() WHERE key = :key"),
+        {"key": _message_key(message_id)},
+    )
+
+
+def release_whatsapp_message(db: Session, message_id: str) -> None:
+    """No se pudo guardar: el próximo reenvío de Meta lo toma de inmediato."""
+    db.execute(
+        text("DELETE FROM assistant_usage_counter WHERE key = :key AND count = 1"), {"key": _message_key(message_id)}
+    )
+    db.commit()
+
+
+def is_whatsapp_message_in_progress(db: Session, message_id: str) -> bool:
+    key = _message_key(message_id)
+    return key is not None and _read_count(db, key) == 1
 
 
 def _read_count(db: Session, key: str) -> int:

@@ -122,7 +122,7 @@ def test_the_musician_cannot_teach_what_the_contract_defines(client, db_session,
 
     res = client.post("/api/v1/assistant/knowledge", json={"question": question, "answer": "Sí, con 50 % de adelanto."})
 
-    assert res.status_code == 422 and "contrata" in res.json()["detail"]
+    assert res.status_code == 422 and "contrato" in res.json()["detail"]
     assert db_session.query(AssistantKnowledgeEntry).count() == 0
 
 

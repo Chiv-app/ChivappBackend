@@ -9,6 +9,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from app.db.insert_once import insert_once
 from app.models.booking import Booking, BookingStatus
 from app.models.booking_location import (
     BookingLocationParticipant,
@@ -97,9 +98,11 @@ def get_or_create_share(db: Session, booking: Booking) -> BookingLocationShare:
         event_address=booking.location_address,
         event_city=booking.location_city,
     )
-    db.add(share)
-    db.flush()
-    return share
+    return insert_once(
+        db,
+        share,
+        lambda: db.query(BookingLocationShare).filter(BookingLocationShare.booking_id == booking.id).first(),
+    )
 
 
 def _collaborator_specs(
@@ -160,7 +163,7 @@ def _collaborator_specs(
             by_user[contractor_user.id] = (
                 contractor_user.id,
                 "contractor",
-                contractor_user.fullname or "Contratista",
+                contractor_user.fullname or "Cliente",
             )
 
     return list(by_user.values())

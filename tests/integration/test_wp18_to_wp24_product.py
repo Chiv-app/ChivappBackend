@@ -28,7 +28,7 @@ def _make_verified_contractor(db_session):
     user = User(
         email=f"contractor-{uuid.uuid4().hex[:8]}@example.com",
         password_hash=hash_password("ContractorPass123!"),
-        fullname="Contratista Fase 4",
+        fullname="Cliente Fase 4",
         role=UserRole.contractor,
         is_active=True,
         is_verified=True,

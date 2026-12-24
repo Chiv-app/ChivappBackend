@@ -50,7 +50,7 @@ def _setup_users(db):
     )
     contractor_user = User(
         email="contractor_v4@test.com",
-        fullname="Contratista V4",
+        fullname="Cliente V4",
         phone="999888777",
         role=UserRole.contractor,
         is_active=True,
@@ -584,7 +584,7 @@ def test_sec4_03_bug4_02_payout_process_releases_only_linked_bookings(
             musician_id=musician.id,
             contractor_id=contractor.id,
             rating=5,
-            comment="Excelente contratista en Evento 1",
+            comment="Excelente cliente en Evento 1",
         )
     )
 

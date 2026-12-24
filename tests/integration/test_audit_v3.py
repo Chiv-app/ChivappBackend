@@ -43,7 +43,7 @@ def _setup_users(db):
     )
     contractor_user = User(
         email="contractor_v3@test.com",
-        fullname="Contratista V3",
+        fullname="Cliente V3",
         phone="999888777",
         role=UserRole.contractor,
         is_active=True,
@@ -116,7 +116,7 @@ def test_bug3_01_fe3_02_bug3_13_booking_link_public_get_empty_dni_and_cancel_exp
     checkout_res = client.post(
         f"/api/v1/booking-links/{link.token}/checkout",
         json={
-            "fullname": "Cliente Nuevo Link",
+            "fullname": "Cliente Nuevo Enlace",
             "email": "nuevo_link_v3@test.com",
             "phone": "987654321",
             "document_number": "",

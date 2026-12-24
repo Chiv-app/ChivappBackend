@@ -119,13 +119,13 @@ def policy_chunk() -> Chunk:
     pct = int(settings.CANCEL_PARTIAL_REFUND_PERCENT)
     content = (
         "Política de cancelación y pagos de Chivapp. Si el cliente cancela con "
-        f"{full} días calendario o más de anticipación, se le reembolsa el 100 % de la tarifa del artista; "
+        f"{full} días calendario o más de anticipación, se le reembolsa el 100 % de la tarifa del músico; "
         f"entre {partial} y {max(partial, full - 1)} días, el {pct} %; con menos de {partial} días no hay reembolso. "
         "La comisión de servicio y el costo de la pasarela de pagos no se reembolsan. "
-        "Si el artista no puede asistir, se devuelve el 100 % de lo pagado. "
+        "Si el músico no puede asistir, se devuelve el 100 % de lo pagado. "
         "Los reembolsos los revisa y aprueba Chivapp. El pago es único y protegido mediante el enlace de Chivapp "
         "(Mercado Pago, que acepta Yape, tarjetas de débito/crédito y transferencia). "
-        "El enlace muestra la tarifa del artista más la comisión de servicio y protección de pagos de Chivapp."
+        "El enlace muestra la tarifa del músico más la comisión de servicio y protección de pagos de Chivapp."
     )
     return Chunk("policy", "cancelacion", content)
 

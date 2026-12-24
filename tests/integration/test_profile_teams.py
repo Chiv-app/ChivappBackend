@@ -167,7 +167,7 @@ def test_switching_to_solo_only_counts_the_members_of_that_profile(client: TestC
 
 
 def _booking(db: Session, profile: MusicianProfile) -> Booking:
-    cuser = User(email=f"c_{uuid.uuid4().hex[:8]}@test.com", fullname="Contratante", role=UserRole.contractor, is_active=True, is_verified=True, email_verified_at=datetime.utcnow())
+    cuser = User(email=f"c_{uuid.uuid4().hex[:8]}@test.com", fullname="Cliente", role=UserRole.contractor, is_active=True, is_verified=True, email_verified_at=datetime.utcnow())
     db.add(cuser)
     db.flush()
     contractor = ContractorProfile(user_id=cuser.id, city="Lima", document_type="DNI", document_number=uuid.uuid4().hex[:8])
@@ -419,7 +419,8 @@ def test_nueva_contrata_already_paid_invites_members_consumes_solo_profile_and_a
     )
     assert payout_res.status_code == 200, payout_res.text
 
-    # Cuando el cliente ingresa más adelante a Chivapp y se registra con su celular, reclama sus reservas en borrador
+    # Registrarse con el celular no demuestra que sea suyo: la reserva se recibe con el enlace que comparte el músico
+    access_token = client.post(f"/api/v1/bookings/{booking_id}/contractor-access-link").json()["token"]
     client.cookies.clear()
     reg_res = client.post(
         "/api/v1/auth/register",
@@ -433,6 +434,8 @@ def test_nueva_contrata_already_paid_invites_members_consumes_solo_profile_and_a
         },
     )
     assert reg_res.status_code == 201, reg_res.text
+    assert client.get("/api/v1/bookings").json() == []
+    assert client.post(f"/api/v1/bookings/contractor-access/{access_token}/claim").status_code == 200
     my_bookings = client.get("/api/v1/bookings")
     assert my_bookings.status_code == 200
     assert any(b["id"] == booking_id for b in my_bookings.json())

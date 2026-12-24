@@ -388,7 +388,7 @@ def register_musician_payout(
     if blocked:
         held = {s.booking.id for s in row.held}
         detail = (
-            "Un show quedó retenido (queja, reembolso o plazo de reclamo) y no se puede pagar."
+            "Un show quedó retenido (reclamo, reembolso o plazo de reclamo) y no se puede pagar."
             if any(b in held for b in blocked)
             else "Uno de estos shows ya fue pagado o ya no tiene saldo."
         )

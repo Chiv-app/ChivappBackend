@@ -359,7 +359,7 @@ def _complaints(db: Session) -> list[AdminTodoItemOut]:
             AdminTodoItemOut(
                 id=f"complaint:{complaint.id}",
                 kind="complaint",
-                title="Queja abierta",
+                title="Reclamo abierto",
                 subtitle=(
                     f"{booking.event_type or 'Evento'} · "
                     f"{musician_display_name(booking.musician) or 'Músico'} · "

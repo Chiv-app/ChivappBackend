@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.hashing import hash_password
 from app.core.jwt import create_access_token
+from app.core.timezone import now_peru
 from app.models.booking import Booking, BookingStatus
 from app.models.contract import Contract
 from app.models.contractor_profile import ContractorProfile
@@ -67,7 +68,7 @@ def _create_signed_booking(db: Session, *, price: Decimal = Decimal("400.00")) -
     contractor_user = User(
         email=f"mp_con_{suffix}@test.com",
         password_hash=hash_password("TestPass123!"),
-        fullname="Contratista MP",
+        fullname="Cliente MP",
         phone=f"+518{digits}",
         role=UserRole.contractor,
         is_active=True,
@@ -1343,13 +1344,15 @@ def test_wp04_wp06_chargeback_debt_cancelled_payout_no_show_and_fee_details(
     assert p_b3.status == PaymentStatus.released
 
     # 5. WP-04 (Paso 5 & 6): No-show y expiración de `change_pending`
+    # Terminó hace 3 horas: dentro del plazo de reclamo a cualquier hora del día en que corra la prueba.
+    show_started = now_peru().replace(tzinfo=None, second=0, microsecond=0) - timedelta(hours=5)
     b4 = Booking(
         musician_id=b1.musician_id,
         contractor_id=b1.contractor_id,
         event_type="Aniversario",
-        event_date=date.today() - timedelta(days=1),
-        start_time=dt_time(15, 0),
-        end_time=dt_time(17, 0),
+        event_date=show_started.date(),
+        start_time=show_started.time(),
+        end_time=(show_started + timedelta(hours=2)).time(),
         location_city="Lima",
         location_address="Calle Los Pinos 123",
         price_agreed=Decimal("450.00"),

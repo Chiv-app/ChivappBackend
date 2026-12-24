@@ -3,6 +3,7 @@ from datetime import time
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.core.timezone import clock_12h
 from app.api import deps
 from app.api.profile_helpers import get_or_create_musician_profile
 from app.api.booking_helpers import parse_uuid
@@ -37,8 +38,19 @@ def _get_current_musician_profile(db: Session, current_user: User) -> MusicianPr
     return get_or_create_musician_profile(db, current_user)
 
 
-def _times_overlap(start_a: time, end_a: time, start_b: time, end_b: time) -> bool:
-    return start_a < end_b and start_b < end_a
+WEEK_MINUTES = 7 * 24 * 60
+
+
+def _week_interval(day_of_week: int, start: time, end: time) -> tuple[int, int]:
+    """Franja en minutos de la semana. Si termina antes de empezar, acaba al día siguiente."""
+    begin = day_of_week * 24 * 60 + start.hour * 60 + start.minute
+    length = (end.hour * 60 + end.minute - start.hour * 60 - start.minute) % (24 * 60)
+    return begin, begin + length
+
+
+def _slots_overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    # El sábado de noche puede llegar al domingo: se compara también una semana antes y después.
+    return any(a[0] < b[1] + shift and b[0] + shift < a[1] for shift in (-WEEK_MINUTES, 0, WEEK_MINUTES))
 
 
 def _assert_no_overlap(
@@ -49,22 +61,20 @@ def _assert_no_overlap(
     end_time: time,
     exclude_id=None,
 ) -> None:
-    """Evita horarios duplicados o que se crucen para el mismo día."""
-    query = db.query(MusicianAvailability).filter(
-        MusicianAvailability.musician_id == musician_id,
-        MusicianAvailability.day_of_week == day_of_week,
-    )
+    """Evita horarios duplicados o que se crucen, también los que pasan de medianoche."""
+    query = db.query(MusicianAvailability).filter(MusicianAvailability.musician_id == musician_id)
     if exclude_id is not None:
         query = query.filter(MusicianAvailability.id != exclude_id)
 
+    wanted = _week_interval(day_of_week, start_time, end_time)
     for slot in query.all():
-        if _times_overlap(start_time, end_time, slot.start_time, slot.end_time):
-            day_label = DAY_LABELS[day_of_week] if 0 <= day_of_week <= 6 else "ese día"
+        if _slots_overlap(wanted, _week_interval(slot.day_of_week, slot.start_time, slot.end_time)):
+            day_label = DAY_LABELS[slot.day_of_week]
             raise HTTPException(
                 400,
                 (
                     f"Ya tienes un horario los {day_label} de "
-                    f"{slot.start_time.strftime('%H:%M')} a {slot.end_time.strftime('%H:%M')} "
+                    f"{clock_12h(slot.start_time)} a {clock_12h(slot.end_time)} "
                     "que se cruza con el horario que intentas agregar."
                 ),
             )
@@ -101,10 +111,10 @@ def create_my_availability(
     musician = _get_current_musician_profile(db, current_user)
 
     if payload.day_of_week < 0 or payload.day_of_week > 6:
-        raise HTTPException(400, "day_of_week debe estar entre 0 y 6")
+        raise HTTPException(400, "Elige un día de la semana.")
 
-    if payload.end_time <= payload.start_time:
-        raise HTTPException(400, "end_time debe ser mayor que start_time")
+    if payload.end_time == payload.start_time:
+        raise HTTPException(400, "La hora de fin no puede ser igual a la de inicio.")
 
     _assert_no_overlap(
         db,
@@ -148,17 +158,13 @@ def update_my_availability(
 
     if "day_of_week" in data:
         if data["day_of_week"] < 0 or data["day_of_week"] > 6:
-            raise HTTPException(400, "day_of_week debe estar entre 0 y 6")
-
-    if "start_time" in data and "end_time" in data:
-        if data["end_time"] <= data["start_time"]:
-            raise HTTPException(400, "end_time debe ser mayor que start_time")
+            raise HTTPException(400, "Elige un día de la semana.")
 
     effective_day = data.get("day_of_week", availability.day_of_week)
     effective_start = data.get("start_time", availability.start_time)
     effective_end = data.get("end_time", availability.end_time)
-    if effective_end <= effective_start:
-        raise HTTPException(400, "end_time debe ser mayor que start_time")
+    if effective_end == effective_start:
+        raise HTTPException(400, "La hora de fin no puede ser igual a la de inicio.")
 
     _assert_no_overlap(
         db,

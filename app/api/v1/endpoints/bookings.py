@@ -20,6 +20,7 @@ from app.services.booking_lifecycle import (
     booking_sort_key,
     can_requote,
     clear_quote_expiration,
+    QUOTE_STAGE_STATUSES,
     expire_stale_quote_bookings,
     is_pre_event,
     needs_client_action,
@@ -43,6 +44,12 @@ from app.api.profile_helpers import get_or_create_contractor_profile
 from app.models.user import User, UserRole
 from app.services.booking_state_machine import assert_can_execute_action, BookingAction
 from app.models.booking import Booking, BookingStatus
+from app.services.payment_guard import (
+    CHARGE_IN_PROGRESS_MESSAGE,
+    charge_in_progress,
+    owner_can_be_replaced,
+    settle_uncertain_charge,
+)
 from app.services.platform_payment import sync_booking_platform_fee
 from app.models.contract import Contract
 from app.models.contractor_profile import ContractorProfile
@@ -125,10 +132,10 @@ def _load_contractor_user(db: Session, contractor_id) -> User:
         ContractorProfile.id == contractor_id
     ).first()
     if not contractor:
-        raise HTTPException(404, "Contratista no encontrado")
+        raise HTTPException(404, "Cliente no encontrado")
     user = db.query(User).filter(User.id == contractor.user_id).first()
     if not user:
-        raise HTTPException(404, "Usuario contratista no encontrado")
+        raise HTTPException(404, "Usuario cliente no encontrado")
     return user
 
 
@@ -159,13 +166,13 @@ def _prepare_booking(
 ) -> tuple[Booking, MusicianProfile]:
     """Valida y arma la solicitud de cotización sin confirmar la transacción."""
     if current_user.role != UserRole.contractor:
-        raise HTTPException(403, "Solo los contratistas pueden crear reservas")
+        raise HTTPException(403, "Solo los clientes pueden crear reservas")
 
     contractor = get_or_create_contractor_profile(db, current_user)
     if not current_user.is_active:
         raise HTTPException(
             status_code=403,
-            detail="Tu cuenta de contratista está desactivada",
+            detail="Tu cuenta de cliente está desactivada",
         )
 
 
@@ -344,7 +351,7 @@ def create_bookings_batch(
         except HTTPException as exc:
             db.rollback()
             failed = db.get(MusicianProfile, mid)
-            name = (failed.stage_name if failed and failed.stage_name else "uno de los artistas")
+            name = (failed.stage_name if failed and failed.stage_name else "uno de los músicos")
             raise HTTPException(
                 status_code=exc.status_code,
                 detail=f"No se envió ninguna solicitud. {name}: {exc.detail}",
@@ -598,9 +605,8 @@ def list_bookings(
             db.query(Booking)
             .filter(
                 Booking.contractor_id == contractor.id,
-                Booking.status.in_(
-                    [BookingStatus.accepted, BookingStatus.contract_pending]
-                ),
+                # También las propuestas de nueva fecha sin respuesta.
+                Booking.status.in_([*QUOTE_STAGE_STATUSES, BookingStatus.change_pending]),
             )
             .all()
         )
@@ -877,6 +883,7 @@ def quote_booking(
         booking.start_time,
         end_time=booking.end_time,
         exclude_booking_id=booking.id,
+        respect_published_hours=False,
     )
 
     is_update = booking.status == BookingStatus.accepted
@@ -965,6 +972,9 @@ def switch_booking_payment_mode(
     booking = get_booking_or_404(db, booking_id)
     assert_booking_musician_owner(db, booking, current_user)
 
+    settle_uncertain_charge(db, booking)
+    booking = db.get(Booking, booking.id, with_for_update=True, populate_existing=True)
+
     if booking.status not in (
         BookingStatus.accepted,
         BookingStatus.contract_pending,
@@ -974,6 +984,8 @@ def switch_booking_payment_mode(
             status_code=400,
             detail="Solo puedes cambiar la modalidad de pago antes de que la reserva sea pagada o confirmada.",
         )
+    if booking.payment_mode != payload.payment_mode and charge_in_progress(db, booking):
+        raise HTTPException(status_code=409, detail=CHARGE_IN_PROGRESS_MESSAGE)
 
     if payload.payment_mode == "direct":
         booking.payment_mode = "direct"
@@ -1018,7 +1030,7 @@ def confirm_direct_booking(
     if booking.status == BookingStatus.cancelled:
         raise HTTPException(
             status_code=400,
-            detail="Esta cotización venció. Pide al artista que vuelva a cotizar.",
+            detail="Esta cotización venció. Pide al músico que vuelva a cotizar.",
         )
 
     if booking.status not in (
@@ -1076,6 +1088,7 @@ def confirm_direct_booking(
         booking.start_time,
         end_time=booking.end_time,
         exclude_booking_id=booking.id,
+        respect_published_hours=False,
     )
 
     saved_sig_url = (
@@ -1176,6 +1189,14 @@ def confirm_direct_booking(
     return booking
 
 
+def _lock_unpaid_quote(db: Session, booking: Booking) -> None:
+    """Con un cobro en curso el cliente no rechaza ni edita: el pago podría aprobarse en ese momento."""
+    settle_uncertain_charge(db, booking)
+    db.refresh(booking, with_for_update=True)
+    if booking.status in QUOTE_STAGE_STATUSES and charge_in_progress(db, booking):
+        raise HTTPException(409, CHARGE_IN_PROGRESS_MESSAGE)
+
+
 @router.post("/{booking_id}/reject-quote", response_model=BookingOut)
 def reject_quote(
     booking_id: str,
@@ -1186,11 +1207,12 @@ def reject_quote(
     booking = get_booking_or_404(db, booking_id)
     assert_booking_contractor_owner(db, booking, current_user)
 
+    _lock_unpaid_quote(db, booking)
     assert_can_execute_action(booking, BookingAction.REJECT_QUOTE, current_user)
 
     booking.status = BookingStatus.cancelled
     booking.cancelled_by = "contractor"
-    booking.rejection_reason = payload.rejection_reason or "Cotización rechazada por el contratista"
+    booking.rejection_reason = payload.rejection_reason or "Cotización rechazada por el cliente"
 
     from app.models.booking_link import BookingLink, BookingLinkStatus
 
@@ -1251,6 +1273,7 @@ def accept_quote(
         booking.start_time,
         end_time=booking.end_time,
         exclude_booking_id=booking.id,
+        respect_published_hours=False,
     )
 
     musician = db.query(MusicianProfile).filter(
@@ -1458,6 +1481,7 @@ def requote_expired_booking(
         booking.start_time,
         end_time=booking.end_time,
         exclude_booking_id=booking.id,
+        respect_published_hours=False,
     )
     _reset_to_requested(db, booking)
     clear_quote_expiration(booking)
@@ -1486,6 +1510,7 @@ def reopen_quote(
     booking = get_booking_or_404(db, booking_id)
     assert_booking_contractor_owner(db, booking, current_user)
 
+    _lock_unpaid_quote(db, booking)
     assert_can_execute_action(booking, BookingAction.REOPEN_QUOTE, current_user)
 
     data = {
@@ -1589,7 +1614,7 @@ def cancel_booking(
     if booking.status in RETAINED_STATUSES and is_event_started(booking):
         raise HTTPException(
             400,
-            "No se puede cancelar una reserva cuyo evento ya inició. Si hubo un inconveniente, registra una queja al finalizar.",
+            "No se puede cancelar una reserva cuyo evento ya inició. Si hubo un inconveniente, registra un reclamo al finalizar.",
         )
 
     cancelled_by = "musician" if current_user.role == UserRole.musician else "contractor"
@@ -1882,7 +1907,7 @@ def claim_contractor_booking_access(
     if current_user.role != UserRole.contractor:
         raise HTTPException(
             status_code=403,
-            detail="Esta reserva solo puede abrirse con una cuenta de contratista.",
+            detail="Esta reserva solo puede abrirse con una cuenta de cliente.",
         )
 
     booking = (
@@ -1919,24 +1944,12 @@ def claim_contractor_booking_access(
     )
     current_email = (current_user.email or "").strip().lower()
 
-    is_placeholder = (
-        existing_contractor is None
-        or not existing_email
-        or existing_email.endswith("@guest.local")
-        or existing_email.endswith("@guest.chivapp.local")
-        or existing_email.endswith("@walkin.chivapp.local")
-        or (
-            existing_contractor.password_hash is None
-            and existing_contractor.email_verified_at is None
-            and not existing_contractor.is_verified
-        )
-    )
     same_email = bool(existing_email and existing_email == current_email)
 
-    if not (is_placeholder or same_email):
+    if not (same_email or owner_can_be_replaced(db, booking, existing_contractor)):
         raise HTTPException(
             status_code=403,
-            detail="Esta reserva ya está vinculada a otra cuenta de contratista. Inicia sesión con el correo registrado en la reserva.",
+            detail="Esta reserva ya está vinculada a otra cuenta de cliente. Inicia sesión con el correo registrado en la reserva.",
         )
 
     booking.contractor_id = claiming_profile.id

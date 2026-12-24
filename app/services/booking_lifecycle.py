@@ -7,7 +7,7 @@ from decimal import Decimal
 from fastapi import HTTPException
 from sqlalchemy.orm import Session, object_session
 
-from app.core.timezone import PERU_TIMEZONE, combine_peru_datetime, now_peru
+from app.core.timezone import clock_12h, PERU_TIMEZONE, combine_peru_datetime, now_peru
 from app.models.booking import Booking, BookingStatus
 from app.models.payment import Payment, PaymentStatus
 
@@ -128,7 +128,8 @@ def is_claim_window_open(booking: Booking, *, now: datetime | None = None) -> bo
 
 
 def format_peru_deadline(value: datetime) -> str:
-    return value.astimezone(PERU_TIMEZONE).strftime("%d/%m/%Y a las %H:%M")
+    local = value.astimezone(PERU_TIMEZONE)
+    return f"{local:%d/%m/%Y} a las {clock_12h(local)}"
 
 
 def assert_can_open_claim(booking: Booking) -> None:
@@ -149,7 +150,7 @@ def assert_can_open_claim(booking: Booking) -> None:
     if booking_facts(booking).released > 0:
         raise HTTPException(
             400,
-            "El pago de esta reserva ya se entregó al artista. "
+            "El pago de esta reserva ya se entregó al músico. "
             f"Si necesitas ayuda, escríbenos a {SUPPORT_CONTACT}.",
         )
 
@@ -298,7 +299,7 @@ def assert_musician_payout_due(booking: Booking) -> None:
         return
     raise HTTPException(
         400,
-        "Todavía no se puede pagar al artista: el cliente puede reclamar hasta el "
+        "Todavía no se puede pagar al músico: el cliente puede reclamar hasta el "
         f"{format_peru_deadline(claim_deadline(booking))}. Se habilita antes si el cliente califica conforme.",
     )
 
@@ -561,9 +562,11 @@ def apply_commitment_fields(
 
 
 QUOTE_EXPIRATION_HOURS = 48
+# Mientras no haya pago la cotización sigue venciendo, aunque el cliente ya haya aceptado el acuerdo.
 QUOTE_STAGE_STATUSES = {
     BookingStatus.accepted,
     BookingStatus.contract_pending,
+    BookingStatus.contract_signed,
 }
 
 
@@ -642,6 +645,7 @@ def expire_stale_quote_bookings(
     """
     from app.models.booking_link import BookingLink, BookingLinkStatus
     from app.services.booking_reschedule import expire_date_proposals
+    from app.services.payment_guard import charge_in_progress
 
     expire_date_proposals(db, bookings, commit=commit)
 
@@ -684,7 +688,7 @@ def expire_stale_quote_bookings(
 
     expired: list[Booking] = []
     for booking in candidates:
-        if booking.id in paid_booking_ids:
+        if booking.id in paid_booking_ids or charge_in_progress(db, booking):
             continue
         booking.status = BookingStatus.cancelled
         booking.cancelled_by = "system"

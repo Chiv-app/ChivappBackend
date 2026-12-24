@@ -19,6 +19,7 @@ from app.api.booking_helpers import (
     serialize_booking_out,
 )
 from app.models.booking import Booking, BookingStatus
+from app.models.booking_complaint import BookingComplaint
 from app.models.contractor_recommendation import ContractorRecommendation
 from app.models.ensemble_member import (
     BookingMemberInvite,
@@ -50,6 +51,7 @@ from app.schemas.ensemble import (
 )
 from app.models.musician_profile import MusicianProfile
 from app.services.booking_notifications import notify_user
+from app.services.settlement import musician_event_income
 from app.services.musician_profiles import member_belongs_to_profile, members_of_profile_clause
 from app.services.email.auth_emails import (
     send_booking_member_invite_email,
@@ -1146,12 +1148,14 @@ def upsert_member_payouts(
         raise HTTPException(404, "Reserva no encontrada")
     _assert_can_manage_member_payouts(db, booking, current_user)
 
-    if booking.price_agreed is None:
+    price_cap = musician_event_income(
+        booking, db.query(BookingComplaint).filter(BookingComplaint.booking_id == booking_id).first()
+    )
+    if price_cap is None:
         raise HTTPException(
             400,
             "La reserva no tiene precio acordado; no se puede repartir el pago.",
         )
-    price_cap = Decimal(str(booking.price_agreed))
 
     existing_rows = (
         db.query(BookingMemberPayout)
@@ -1225,7 +1229,7 @@ def upsert_member_payouts(
         raise HTTPException(
             400,
             f"El reparto total (S/ {total_assigned:.2f}) no puede exceder "
-            f"el precio del evento (S/ {price_cap:.2f}).",
+            f"lo que recibes por el show (S/ {price_cap:.2f}).",
         )
 
     db.commit()
@@ -1347,6 +1351,10 @@ def list_member_settlements(
         .filter(BookingMemberPayout.booking_id.in_(booking_ids))
         .all()
     )
+    complaints = {
+        c.booking_id: c
+        for c in db.query(BookingComplaint).filter(BookingComplaint.booking_id.in_(booking_ids)).all()
+    }
     reviews = {
         row[0]
         for row in db.query(ContractorRecommendation.booking_id)
@@ -1377,6 +1385,10 @@ def list_member_settlements(
             if i.status == BookingMemberInviteStatus.accepted
         ]
         booking_payouts = payouts_by_booking.get(booking.id, {})
+        if booking.status == BookingStatus.cancelled:
+            # Un show cancelado ya no se le debe a nadie: solo queda el registro de lo que sí se pagó.
+            booking_payouts = {k: p for k, p in booking_payouts.items() if p.status == BookingMemberPayoutStatus.paid}
+            accepted = [i for i in accepted if i.ensemble_member_id in booking_payouts]
         if not accepted and not booking_payouts:
             continue
 
@@ -1455,7 +1467,7 @@ def list_member_settlements(
                 start_time=booking.start_time,
                 location_city=booking.location_city,
                 status=booking.status.value,
-                price_agreed=booking.price_agreed,
+                price_agreed=musician_event_income(booking, complaints.get(booking.id)),
                 can_pay=can_pay,
                 has_contractor_review=has_review,
                 members=lines,
@@ -1628,6 +1640,8 @@ def list_my_member_income(
             if hasattr(payout.status, "value")
             else str(payout.status)
         )
+        if booking.status == BookingStatus.cancelled and status != BookingMemberPayoutStatus.paid.value:
+            continue
         total_assigned += amount
         if status == BookingMemberPayoutStatus.paid.value:
             total_paid += amount

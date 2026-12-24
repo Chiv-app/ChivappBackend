@@ -181,9 +181,12 @@ def pending_conversations(db: Session, pending: AssistantPendingQuestion, user_i
 
 
 def register_pending_question(
-    db: Session, profile: Any, conversation: Any, question: str, context: str | None = None
+    db: Session, profile: Any, conversation: Any, question: str, context: str | None = None, *, notify: Any = None
 ) -> AssistantPendingQuestion:
-    """Anota una duda que el asistente no supo responder; si ya estaba abierta, solo suma una vez más."""
+    """Anota una duda que el asistente no supo responder; si ya estaba abierta, solo suma una vez más.
+
+    Con `notify` (el usuario del músico) se le avisa de cada duda nueva: el cliente espera su respuesta.
+    """
     clean = " ".join((question or "").split())[:300] or "Duda sin texto"
     for pending in (
         db.query(AssistantPendingQuestion)
@@ -206,6 +209,17 @@ def register_pending_question(
     _add_pending_client(pending, conversation)
     db.add(pending)
     db.flush()
+    if notify is not None and getattr(conversation, "channel", None) == "whatsapp":
+        from app.services.booking_notifications import notify_user
+
+        notify_user(
+            db,
+            user=notify,
+            type="assistant_pending_question",
+            title="Un cliente espera tu respuesta",
+            message=f"{getattr(conversation, 'client_name', None) or 'Un cliente'} preguntó algo que tu asistente no sabe: «{clean[:160]}»",
+            meta={"link": "/musician/assistant?tab=pending"},
+        )
     return pending
 
 
@@ -430,11 +444,6 @@ def config_like(profile: Any, payload: Any | None, saved: Any) -> Any:
     )
 
 
-def cheaper_package(packages: list[dict[str, Any]], base_price: float) -> dict[str, Any] | None:
-    cheaper = [p for p in packages if float(p.get("price") or 0) < base_price]
-    return max(cheaper, key=lambda p: float(p.get("price") or 0)) if cheaper else None
-
-
 def _parse_time(value: str | None):
     from datetime import time
 
@@ -487,12 +496,12 @@ def preview_quote(profile: Any, config: Any, body: Any) -> dict[str, Any]:
 
 def _scenarios(profile: Any, config: Any) -> list[tuple[str, str, dict[str, Any]]]:
     """Casos típicos cotizados con la configuración dada: (clave, etiqueta, cotización)."""
-    from app.services.musician_assistant import calculate_smart_quote
+    from app.services.musician_assistant import calculate_smart_quote, cheaper_option
 
     city = profile.location_city
     year = date.today().year
     base = calculate_smart_quote(profile, config, zone_or_city=city, start_time=_parse_time("20:00"))
-    cheaper = cheaper_package(list(config.packages or []), base["base_price"])
+    cheaper = cheaper_option(profile, config, members_count=None, duration_hours=None) if config.packages else None
     cases: list[tuple[str, str, dict[str, Any]]] = [
         ("standard", "Show estándar de 1 hora", base),
         ("two_hours", "Dos horas de show", calculate_smart_quote(profile, config, duration_hours=2, zone_or_city=city, start_time=_parse_time("20:00"))),
@@ -505,7 +514,7 @@ def _scenarios(profile: Any, config: Any) -> list[tuple[str, str, dict[str, Any]
             (
                 "cheaper",
                 "El cliente pide algo más económico",
-                calculate_smart_quote(profile, config, members_count=int(cheaper.get("members_count") or 1), zone_or_city=city, start_time=_parse_time("20:00")),
+                calculate_smart_quote(profile, config, members_count=cheaper["members_count"], zone_or_city=city, start_time=_parse_time("20:00")),
             )
         )
     return cases

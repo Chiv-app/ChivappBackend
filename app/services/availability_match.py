@@ -11,6 +11,7 @@ from datetime import date, time, timedelta
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from app.core.timezone import clock_12h
 from app.models.booking import Booking, BookingStatus
 from app.models.ensemble_member import BookingMemberInvite, BookingMemberInviteStatus, EnsembleMember
 from app.models.musician_availability import MusicianAvailability
@@ -54,11 +55,14 @@ def list_musician_slots(db: Session, musician_id) -> list[MusicianAvailability]:
 
 
 def format_time(value: time) -> str:
-    return value.strftime("%H:%M")
+    return clock_12h(value)
 
 
-def slot_covers(slot: MusicianAvailability, start_time: time) -> bool:
-    return slot.start_time <= start_time < slot.end_time
+def slot_minutes(slot: MusicianAvailability) -> tuple[int, int]:
+    """Franja en minutos desde la medianoche de su día. «20:00–02:00» termina al día siguiente."""
+    begin = slot.start_time.hour * 60 + slot.start_time.minute
+    finish = slot.end_time.hour * 60 + slot.end_time.minute
+    return begin, finish if finish > begin else finish + 24 * 60
 
 
 def matching_slots(
@@ -70,7 +74,12 @@ def matching_slots(
     day_slots = [slot for slot in slots if slot.day_of_week == dow]
     if start_time is None:
         return day_slots
-    return [slot for slot in day_slots if slot_covers(slot, start_time)]
+    minute = start_time.hour * 60 + start_time.minute
+    covering = [slot for slot in day_slots if slot_minutes(slot)[0] <= minute < slot_minutes(slot)[1]]
+    # La madrugada puede pertenecer a la franja que empezó el día anterior.
+    previous = (dow - 1) % 7
+    covering += [slot for slot in slots if slot.day_of_week == previous and minute + 24 * 60 < slot_minutes(slot)[1]]
+    return covering
 
 
 def _interval_minutes(start_time: time, end_time: time | None = None) -> tuple[int, int]:
@@ -175,10 +184,7 @@ def is_free_on_date(
     if start_time is not None:
         return _fits(_interval_minutes(start_time)[0])
 
-    windows = [
-        (s.start_time.hour * 60 + s.start_time.minute, s.end_time.hour * 60 + s.end_time.minute)
-        for s in day_slots
-    ] or [DEFAULT_DAY_WINDOW]
+    windows = [slot_minutes(s) for s in day_slots] or [DEFAULT_DAY_WINDOW]
     for begin, finish in windows:
         starts = [max(begin, earliest_minute), *(end for _, end in busy)]
         if any(begin <= start < finish and _fits(start) for start in starts):
@@ -194,7 +200,10 @@ def assert_no_booking_overlap(
     end_time: time | None = None,
     *,
     exclude_booking_id=None,
+    for_musician: bool = False,
 ) -> None:
+    """Que la hora no choque con otro show. `for_musician`: quien lee el aviso es el propio músico."""
+    who = "Ya tienes" if for_musician else "El músico ya tiene"
     profile_ids, user_id = _person_scope(db, musician_id)
     convoked_ids: set = set()
     nearby_days = [
@@ -247,9 +256,9 @@ def assert_no_booking_overlap(
         if req_start < other_end and other_start < req_end:
             raise HTTPException(
                 400,
-                "El músico ya tiene un compromiso como integrante en ese horario."
+                f"{who} un compromiso como integrante en ese horario."
                 if getattr(other, "id", None) in convoked_ids
-                else "El músico ya tiene una reserva activa en ese horario.",
+                else f"{who} una reserva a esa hora.",
             )
 
 
@@ -261,7 +270,12 @@ def assert_musician_available(
     end_time: time | None = None,
     *,
     exclude_booking_id=None,
+    respect_published_hours: bool = True,
 ) -> None:
+    """Que no choque con otro show y, si la hora la elige el cliente, que esté dentro del horario publicado.
+
+    Cuando es el propio músico quien registra, cotiza o acepta esa hora, su horario publicado no lo limita.
+    """
     assert_no_booking_overlap(
         db,
         musician_id,
@@ -269,27 +283,29 @@ def assert_musician_available(
         start_time,
         end_time=end_time,
         exclude_booking_id=exclude_booking_id,
+        for_musician=not respect_published_hours,
     )
 
+    if not respect_published_hours:
+        return
+    reason = outside_published_hours(db, musician_id, event_date, start_time)
+    if reason:
+        raise HTTPException(400, reason)
+
+
+def outside_published_hours(db: Session, musician_id, event_date: date, start_time: time) -> str | None:
+    """Por qué esa hora queda fuera del horario publicado, o None si está dentro."""
     slots = list_musician_slots(db, musician_id)
     if not slots:
         # El músico no tiene franjas restringidas publicadas; disponibilidad abierta sujeta a confirmación en cotización.
-        return
+        return None
+    if matching_slots(slots, event_date, start_time):
+        return None
 
     day_slots = matching_slots(slots, event_date)
     if not day_slots:
         labels = sorted({DAY_LABELS[s.day_of_week] for s in slots})
-        raise HTTPException(
-            400,
-            "El músico no está disponible ese día. "
-            f"Días disponibles: {', '.join(labels)}.",
-        )
+        return f"El músico no está disponible ese día. Días disponibles: {', '.join(labels)}."
 
-    if not matching_slots(slots, event_date, start_time):
-        windows = ", ".join(
-            f"{format_time(s.start_time)}–{format_time(s.end_time)}" for s in day_slots
-        )
-        raise HTTPException(
-            400,
-            f"La hora está fuera de la disponibilidad del músico ({windows}).",
-        )
+    windows = ", ".join(f"{format_time(s.start_time)} a {format_time(s.end_time)}" for s in day_slots)
+    return f"La hora está fuera de la disponibilidad del músico ({windows})."

@@ -4,6 +4,11 @@ from zoneinfo import ZoneInfo
 PERU_TIMEZONE = ZoneInfo("America/Lima")
 
 
+def clock_12h(value: time | datetime) -> str:
+    """«20:00» -> «8:00 p. m.», como se muestra la hora en toda la app."""
+    return f"{value.hour % 12 or 12}:{value.minute:02d} {'a. m.' if value.hour < 12 else 'p. m.'}"
+
+
 def now_peru() -> datetime:
     """Retorna el datetime actual timezone-aware en zona horaria de Perú (America/Lima)."""
     return datetime.now(PERU_TIMEZONE)

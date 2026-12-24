@@ -111,6 +111,6 @@ def publish_profile(db: Session, profile: MusicianProfile, user: User) -> None:
     if user.is_active and not was_published:
         # Si un administrador quitó el acceso a la cuenta con el perfil ya publicado, solo él lo devuelve.
         # `is_verified` es la cuenta habilitada para operar, no la etiqueta pública de identidad.
-        user.is_verified = True
+        user.enable_account()
     if not was_published and profile.identity_status == IDENTITY_PENDING:
         _notify_review(db, profile, user)

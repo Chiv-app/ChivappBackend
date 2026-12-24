@@ -28,10 +28,15 @@ import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
 from sqlalchemy import func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.orm import Session, object_session
 
+from app.db.insert_once import insert_once
+from app.core.timezone import clock_12h
 from app.core.config import settings
+from app.models.booking import Booking
 from app.models.booking_link import BookingLink, BookingLinkStatus
+from app.models.contractor_profile import ContractorProfile
 from app.models.ensemble_member import EnsembleMember, EnsembleMemberStatus
 from app.models.musician_assistant import (
     AssistantConversation,
@@ -63,11 +68,11 @@ from app.services.assistant_usage import (
     consume_ai_call,
     consume_contact_message_slot,
 )
-from app.services.availability_match import assert_musician_available
+from app.services.availability_match import assert_musician_available, format_time
 from app.services.booking_notifications import notify_user
 from app.services.calendar_service import get_busy_blocks
 from app.services.musician_profiles import list_user_profiles, resolve_active_profile
-from app.services.person_calendar import CalendarRange, list_calendar_events, subtract_synced_events
+from app.services.person_calendar import CONFIRMED_STATUSES, CalendarRange, list_calendar_events, subtract_synced_events
 from app.services.uniqueness import normalize_phone
 
 logger = logging.getLogger(__name__)
@@ -174,11 +179,10 @@ def get_or_create_assistant_config(
     db: Session,
     profile: MusicianProfile,
 ) -> MusicianAssistantConfig:
-    config = (
-        db.query(MusicianAssistantConfig)
-        .filter(MusicianAssistantConfig.profile_id == profile.id)
-        .first()
-    )
+    def find() -> MusicianAssistantConfig | None:
+        return db.query(MusicianAssistantConfig).filter(MusicianAssistantConfig.profile_id == profile.id).first()
+
+    config = find()
     if config is None:
         default_zones = []
         if profile.location_city:
@@ -210,7 +214,7 @@ def get_or_create_assistant_config(
             max_discount_percent=Decimal("0.00"),
             custom_instructions=None,
         )
-        db.add(config)
+        config = insert_once(db, config, find)
         db.commit()
         db.refresh(config)
     return config
@@ -220,11 +224,10 @@ def get_or_create_whatsapp_channel(
     db: Session,
     user: User,
 ) -> MusicianWhatsAppChannel:
-    channel = (
-        db.query(MusicianWhatsAppChannel)
-        .filter(MusicianWhatsAppChannel.user_id == user.id)
-        .first()
-    )
+    def find() -> MusicianWhatsAppChannel | None:
+        return db.query(MusicianWhatsAppChannel).filter(MusicianWhatsAppChannel.user_id == user.id).first()
+
+    channel = find()
     if channel is None:
         channel = MusicianWhatsAppChannel(
             user_id=user.id,
@@ -235,7 +238,7 @@ def get_or_create_whatsapp_channel(
             ignore_personal_chats=False,
             ignored_phones=[],
         )
-        db.add(channel)
+        channel = insert_once(db, channel, find)
         db.commit()
         db.refresh(channel)
     return channel
@@ -393,6 +396,12 @@ def calculate_smart_quote(
                 abs(int(p.get("members_count", 1)) - members_count),
                 abs(float(p.get("duration_hours", 1.0)) - eff_hours),
             ),
+        )
+    elif len(packages) > 1 and duration_hours and duration_hours > 0:
+        # Sin número de integrantes manda la duración; si empatan, el paquete más completo.
+        chosen_pkg = min(
+            packages,
+            key=lambda p: (abs(float(p.get("duration_hours") or 1.0) - eff_hours), -int(p.get("members_count") or 1)),
         )
     elif len(packages) > 1:
         # Preferir el paquete estándar (el de mayor integrantes o el de 1h)
@@ -565,6 +574,7 @@ def calculate_smart_quote(
     negotiation_note: str | None = None
     neg_rules = dict(getattr(config, "negotiation_rules", None) or {})
     stepped_on = bool(neg_rules.get("stepped_discount"))
+    discount_round = max(1, int(discount_round or 0))  # pedir rebaja ya es la primera ronda
     if requested_discount:
         max_amt = float(config.max_discount_amount or 0.0)
         max_pct = float(config.max_discount_percent or 0.0)
@@ -572,7 +582,7 @@ def calculate_smart_quote(
         candidates = [d for d in (max_amt, pct_amt) if d > 0]
         full_discount = min(max(candidates), max(0.0, gross_total - 10.0)) if candidates else 0.0
 
-        if stepped_on and discount_round > 0:
+        if stepped_on:
             if neg_rules.get("weekday_only_discount") and event_date is not None and event_date.weekday() >= 4:
                 discount_applied = 0.0
                 negotiation_note = (
@@ -637,6 +647,88 @@ def calculate_smart_quote(
     }
 
 
+def client_own_booking(
+    db: Session,
+    *,
+    profile: MusicianProfile,
+    conversation: AssistantConversation,
+    event_date: date,
+    start_time: time,
+    end_time: time | None = None,
+) -> Booking | None:
+    """La reserva ya pagada de este mismo cliente que ocupa esa hora: no es un cruce, es su propio show."""
+    conditions = []
+    link = db.get(BookingLink, conversation.last_booking_link_id) if conversation.last_booking_link_id else None
+    if link is not None and link.booking_id:
+        conditions.append(Booking.id == link.booking_id)
+    phone = normalize_phone(conversation.client_phone) if conversation.client_phone else None
+    if phone and conversation.channel == "whatsapp":
+        # El número lo certifica WhatsApp. En las reservas puede estar guardado con o sin el código del país.
+        written = (phone, f"51{phone}", f"+51{phone}")
+        conditions.append(
+            Booking.id.in_(
+                db.query(BookingLink.booking_id).filter(
+                    BookingLink.musician_id == profile.id, BookingLink.client_phone.in_(written), BookingLink.booking_id.isnot(None)
+                )
+            )
+        )
+        conditions.append(
+            Booking.contractor_id.in_(
+                db.query(ContractorProfile.id).join(User, User.id == ContractorProfile.user_id).filter(User.phone.in_(written))
+            )
+        )
+    if not conditions:
+        return None
+
+    def interval(day: date, start: time, end: time | None) -> tuple[datetime, datetime]:
+        begins = datetime.combine(day, start)
+        if end is None or end == start:
+            return begins, begins + timedelta(hours=1)
+        return begins, datetime.combine(day + timedelta(days=1 if end < start else 0), end)
+
+    wanted_start, wanted_end = interval(event_date, start_time, end_time)
+    bookings = (
+        db.query(Booking)
+        .filter(
+            Booking.musician_id == profile.id,
+            Booking.status.in_(CONFIRMED_STATUSES),
+            Booking.event_date.between(event_date - timedelta(days=1), wanted_end.date()),
+            or_(*conditions),
+        )
+        .all()
+    )
+    for booking in bookings:
+        starts, ends = interval(booking.event_date, booking.start_time, booking.end_time)
+        if starts < wanted_end and wanted_start < ends:
+            return booking
+    return None
+
+
+def own_booking_message(booking: Booking) -> str:
+    return (
+        f"Tu reserva del *{_human_date(booking.event_date.isoformat())} a las {format_time(booking.start_time)}* ya está "
+        "confirmada ✅. Si necesitas cambiar la fecha o cancelarla, hazlo desde tu reserva en Chivapp. "
+        "¿En qué más te ayudo?"
+    )
+
+
+def cheaper_option(
+    profile: MusicianProfile, config: MusicianAssistantConfig, *, members_count: int | None, duration_hours: float | None
+) -> dict[str, Any] | None:
+    """El paquete inmediatamente más económico para la misma duración, o None si el cliente ya tiene el más barato."""
+
+    def price(members: int | None) -> dict[str, Any]:
+        return calculate_smart_quote(profile, config, members_count=members, duration_hours=duration_hours)
+
+    current = price(members_count)
+    options = []
+    for package in list(config.packages or []) or _default_packages_for_profile(profile):
+        quote = price(int(package.get("members_count") or 1))
+        if quote["final_price"] < current["final_price"]:
+            options.append(quote)
+    return max(options, key=lambda q: q["final_price"]) if options else None
+
+
 def check_profile_availability_summary(
     db: Session,
     profile: MusicianProfile,
@@ -660,21 +752,21 @@ def check_profile_availability_summary(
     user = profile.user or db.get(User, profile.user_id)
     if user is not None:
         try:
-            rng = CalendarRange(start=event_date, end=event_date)
+            req_start = datetime.combine(event_date, start_time)
+            if end_time is None or end_time == start_time:
+                req_end = req_start + timedelta(hours=1)
+            else:
+                # Si termina antes de la hora de inicio, el show acaba al día siguiente.
+                req_end = datetime.combine(event_date + timedelta(days=1 if end_time < start_time else 0), end_time)
+            rng = CalendarRange(start=event_date, end=req_end.date())
             res = get_busy_blocks(
                 user,
                 datetime.combine(event_date, time.min),
-                datetime.combine(event_date + timedelta(days=1), time.min),
+                datetime.combine(req_end.date() + timedelta(days=1), time.min),
             )
             busy = res.busy
             if busy:
                 busy = subtract_synced_events(busy, list_calendar_events(db, user, rng))
-            req_start = datetime.combine(event_date, start_time)
-            req_end = (
-                datetime.combine(event_date, end_time)
-                if end_time and end_time > start_time
-                else req_start + timedelta(hours=1)
-            )
             for block in busy:
                 b_start = datetime.fromisoformat(block["start"]).replace(tzinfo=None)
                 b_end = datetime.fromisoformat(block["end"]).replace(tzinfo=None)
@@ -1587,6 +1679,12 @@ def _human_date(iso: Any) -> str:
     return f"{_WEEKDAY_NAMES[d.weekday()]} {d.day} de {_MONTH_NAMES[d.month - 1]}"
 
 
+def _human_time(value: Any) -> str:
+    """'20:00' -> '8:00 p. m.'. Si no se entiende, devuelve el texto tal cual."""
+    parsed = parse_time(value)
+    return clock_12h(parsed) if parsed else str(value or "")
+
+
 def _has_district(extracted: dict[str, Any], profile: MusicianProfile, config: MusicianAssistantConfig) -> bool:
     """True si se sabe en qué distrito o ciudad es el evento (dicho o contenido en la dirección)."""
     if extracted.get("location_city"):
@@ -1620,6 +1718,15 @@ def _date_conflict_message(conflict: dict[str, Any]) -> str:
     )
 
 
+def _no_discount_yet_note(config: MusicianAssistantConfig) -> str:
+    """Respuesta por reglas a un pedido de rebaja que, por la negociación del músico, todavía no baja el precio."""
+    rules = dict(getattr(config, "negotiation_rules", None) or {})
+    if rules.get("offer_extra_before_discount", True):
+        extra = (rules.get("extra_offer_text") or "1 canción especial sin costo adicional").strip()
+        return f"Este es nuestro mejor precio por el show completo, y podemos sumarle *{extra}*."
+    return "Este es nuestro mejor precio por el show completo."
+
+
 def _wa_format(text: str) -> str:
     """WhatsApp pone en negrita con un solo asterisco: '**x**' (Markdown) se vería con los asteriscos a la vista."""
     return re.sub(r"\*\*(.+?)\*\*", r"*\1*", text, flags=re.DOTALL)
@@ -1643,7 +1750,7 @@ def _show_facts(profile: MusicianProfile, config: MusicianAssistantConfig, quote
     facts: list[str] = []
     bio = (getattr(profile, "bio", None) or getattr(profile, "portfolio_description", None) or "").strip()
     if bio:
-        facts.append(f"Sobre el artista: {bio[:320]}")
+        facts.append(f"Sobre el músico: {bio[:320]}")
     pkg_name = quote.get("package_name")
     if pkg_name:
         line = f"Formato cotizado: {pkg_name}"
@@ -1745,6 +1852,7 @@ def _build_assistant_reply_raw(
     carries_booking_data: bool = False,
     allow_model: bool = True,
     handoff_seen: bool = False,
+    own_booking: Booking | None = None,
 ) -> str:
     """Construye la respuesta del asistente (vía Gemini 3.8 Flash si hay API key, o motor conversacional estructurado).
 
@@ -1798,10 +1906,25 @@ def _build_assistant_reply_raw(
             )
         return "¡Con gusto! Cualquier otra duda, escríbeme por aquí."
 
+    if own_booking is not None:
+        if followup == "info":
+            return _info_reply(
+                profile=profile,
+                config=config,
+                user_message=user_message,
+                quote=quote,
+                booking_link_url=None,
+                usage_db=usage_db if allow_model else None,
+                usage_user_id=usage_user_id,
+            )
+        if followup == "ack" and not carries_booking_data:
+            return "¡Con gusto! Cualquier otra duda, escríbeme por aquí."
+        return own_booking_message(own_booking)
+
     if availability_ok is False:
         return (
             f"Te comento que para esa fecha y hora ({_human_date(extracted.get('event_date'))} a las "
-            f"{extracted.get('start_time')}) no podemos: {availability_reason} "
+            f"{_human_time(extracted.get('start_time'))}) no podemos: {availability_reason} "
             "¿Te gustaría que revisemos otra hora ese mismo día o una fecha cercana?"
         )
 
@@ -1825,9 +1948,9 @@ def _build_assistant_reply_raw(
         note = f"{extra_note}\n\n" if extra_note else ""
         return (
             f"¡Excelente{greeting_name}! {note}Tenemos disponibilidad confirmada en agenda para tu **{extracted.get('event_type')}** "
-            f"el **{_human_date(extracted.get('event_date'))} a las {extracted.get('start_time')}** en **{extracted.get('location_address')}**.\n\n"
+            f"el **{_human_date(extracted.get('event_date'))} a las {_human_time(extracted.get('start_time'))}** en **{extracted.get('location_address')}**.\n\n"
             f"💰 **Cotización:** {quote['summary']}\n\n"
-            "Para formalizar nuestra contrata con todas las garantías, ya dejé cargados todos tus datos en Chivapp. "
+            "Para formalizar la reserva con todas las garantías, ya dejé cargados todos tus datos en Chivapp. "
             f"Solo ingresa a este enlace para revisar el contrato digital, firmarlo y asegurar tu fecha:\n👉 {booking_link_url}"
         )
 
@@ -1872,13 +1995,13 @@ def _build_assistant_reply_raw(
         f"- Instrucciones del músico: {config.custom_instructions or 'Sé amable, claro y conciso.'}\n"
         f"- Estilo: {tone_prompt(config)}\n"
         f"- Datos ya recopilados: {json.dumps(extracted, ensure_ascii=False)}\n"
-        f"- Datos que aún faltan para generar el link de contrato en Chivapp: {', '.join(missing_labels)}\n"
+        f"- Datos que aún faltan para generar el enlace de contrato en Chivapp: {', '.join(missing_labels)}\n"
         + (f"- Dato real del show: {'; '.join(_show_facts(profile, config, quote))}\n" if followup == "info" else "")
         + (f"- Aviso para el cliente: {extra_note}\n" if extra_note else "")
         + "\nREGLA DE ORO: Responde en español en máximo 4 líneas, de forma cálida y profesional. "
         "Si el cliente hizo una pregunta, contéstala primero con los datos de arriba, sin inventar nada. "
         "Dale el precio calculado según la cotización actual (no otro) y TERMINA siempre pidiéndole los datos "
-        "que faltan para generarle su link de contrato en Chivapp. Usa un solo asterisco para negritas."
+        "que faltan para generarle su enlace de contrato en Chivapp. Usa un solo asterisco para negritas."
     )
     try:
         gemini_reply = _call_gemini_interaction(
@@ -1909,7 +2032,7 @@ def _build_assistant_reply_raw(
         intro_parts.append(extra_note)
     if availability_ok is True and extracted.get("event_date") and extracted.get("start_time"):
         intro_parts.append(
-            f"✅ Te confirmo que **sí tenemos libre el {_human_date(extracted['event_date'])} a las {extracted['start_time']}**."
+            f"✅ Te confirmo que **sí tenemos libre el {_human_date(extracted['event_date'])} a las {_human_time(extracted.get('start_time'))}**."
         )
     intro_parts.append(f"💰 Según lo que me comentas, la tarifa es: **{quote['summary']}**.")
     if followup != "info" and repertoire_titles and any(
@@ -1981,13 +2104,32 @@ def release_unblocked_conversations(db: Session, user_id: Any, channel: Musician
     return released
 
 
+def current_messages(conversation: AssistantConversation) -> list[dict[str, Any]]:
+    """Mensajes guardados ahora mismo, con el chat bloqueado hasta el commit.
+
+    Otra petición (el músico desde su celular, otro mensaje del cliente) pudo agregar uno mientras se preparaba la
+    respuesta: escribir sobre la lista leída al empezar lo borraría.
+    """
+    session = object_session(conversation)
+    if session is None or not sa_inspect(conversation).persistent:
+        return list(conversation.messages or [])
+    session.flush()
+    row = (
+        session.query(AssistantConversation.messages)
+        .filter(AssistantConversation.id == conversation.id)
+        .with_for_update()
+        .first()
+    )
+    return list((row[0] if row else conversation.messages) or [])
+
+
 def append_message(
     conversation: AssistantConversation, sender: str, text: str, media_type: str = "text", **extra: Any
 ) -> None:
     """Agrega un mensaje al chat (la lista JSONB se reemplaza para que SQLAlchemy detecte el cambio)."""
     now = datetime.utcnow()
     conversation.messages = [
-        *(conversation.messages or []),
+        *current_messages(conversation),
         {
             "id": uuid.uuid4().hex[:12],
             "sender": sender,
@@ -2003,10 +2145,38 @@ def append_message(
 
 def mark_last_message_failed(conversation: AssistantConversation) -> None:
     """WhatsApp no aceptó la última respuesta: el cliente no la recibió."""
-    messages = [dict(m) for m in (conversation.messages or [])]
-    if messages and messages[-1].get("sender") != "client":
-        messages[-1]["delivery"] = "failed"
-        conversation.messages = messages
+    _update_last_reply(conversation, delivery="failed")
+
+
+def note_sent_ids(conversation: AssistantConversation, ids: list[str]) -> None:
+    """Guarda los ids de WhatsApp de la última respuesta, para reconocerla si Meta avisa después que no llegó."""
+    if ids:
+        _update_last_reply(conversation, wa_ids=ids)
+
+
+def _update_last_reply(conversation: AssistantConversation, **values: Any) -> None:
+    messages = [dict(m) for m in current_messages(conversation)]
+    for message in reversed(messages):
+        if message.get("sender") == "assistant":
+            message.update(values)
+            conversation.messages = messages
+            return
+
+
+def mark_undelivered(db: Session, *, user_id: Any, client_phone: str, wa_id: str) -> AssistantConversation | None:
+    """Meta aceptó el mensaje pero no pudo entregarlo. Devuelve el chat si el mensaje era suyo y no estaba marcado."""
+    conversation = find_whatsapp_conversation(db, user_id, client_phone)
+    if conversation is None or not wa_id:
+        return None
+    messages = [dict(m) for m in current_messages(conversation)]
+    for message in reversed(messages):
+        if wa_id in (message.get("wa_ids") or []):
+            if message.get("delivery") == "failed":
+                return None
+            message["delivery"] = "failed"
+            conversation.messages = messages
+            return conversation
+    return None
 
 
 def find_whatsapp_conversation(db: Session, user_id: Any, client_phone: str) -> AssistantConversation | None:
@@ -2023,9 +2193,19 @@ def find_whatsapp_conversation(db: Session, user_id: Any, client_phone: str) -> 
 
 
 def record_incoming_message(
-    db: Session, *, user: User, client_phone: str, client_name: str | None, text: str, media_type: str = "text"
+    db: Session,
+    *,
+    user: User,
+    client_phone: str,
+    client_name: str | None,
+    text: str,
+    media_type: str = "text",
+    unless_saved_since: datetime | None = None,
 ) -> AssistantConversation:
-    """Guarda un mensaje del cliente sin procesarlo, para que nunca se pierda aunque el asistente no pueda atenderlo."""
+    """Guarda un mensaje del cliente sin procesarlo, para que nunca se pierda aunque el asistente no pueda atenderlo.
+
+    `unless_saved_since`: el turno que falló empezó a esa hora; si alcanzó a guardar el mensaje, no se repite.
+    """
     conversation = find_whatsapp_conversation(db, user.id, client_phone)
     if conversation is None:
         profile = resolve_active_profile(db, user)
@@ -2041,7 +2221,14 @@ def record_incoming_message(
         )
         db.add(conversation)
         db.flush()
-    append_message(conversation, "client", text, media_type)
+    already_saved = unless_saved_since is not None and any(
+        m.get("sender") == "client"
+        and str(m.get("created_at") or "") >= unless_saved_since.isoformat()
+        and (m.get("media_type") == "audio" or str(m.get("text") or "").strip() == text.strip()[:4000])
+        for m in current_messages(conversation)
+    )
+    if not already_saved:
+        append_message(conversation, "client", text, media_type)
     return conversation
 
 
@@ -2154,12 +2341,31 @@ def _purge_stale_reservation_state(db: Session, conversation: AssistantConversat
             "calculated_price",
             "quote_summary",
             "requested_discount",
+            "discount_round",
             "date_conflict",
         ):
             state.pop(key, None)
         conversation.extracted_data = state
         if conversation.status == "link_sent":
             conversation.status = "bot_active"
+
+
+AUDIO_NOT_PROCESSED = "🎤 Audio"
+AUDIO_NOT_UNDERSTOOD = "🎤 Audio que no se pudo entender"
+AUDIO_NOT_UNDERSTOOD_REPLY = (
+    "No logré entender tu audio. ¿Me lo repites en un lugar con menos ruido o me lo escribes? Así te ayudo enseguida."
+)
+
+
+def _musician_wrote_meanwhile(conversation: AssistantConversation, client_message_id: str) -> bool:
+    """El músico contestó desde su celular mientras el asistente preparaba la respuesta."""
+    seen = False
+    for message in current_messages(conversation):
+        if message.get("id") == client_message_id:
+            seen = True
+        elif seen and message.get("sender") == "musician":
+            return True
+    return False
 
 
 def process_assistant_turn(
@@ -2185,7 +2391,7 @@ def process_assistant_turn(
     if audio_base64 and channel_type == "whatsapp" and _whatsapp_audio_will_be_ignored(db, user, client_phone):
         audio_base64 = None
         if not (message_text or "").strip():
-            message_text = "Audio de consulta de evento"
+            message_text = AUDIO_NOT_PROCESSED
 
     # 1. Si viene audio, transcribir/extraer primero
     media_type = "audio" if audio_base64 else "text"
@@ -2199,7 +2405,10 @@ def process_assistant_turn(
             usage_user_id=user.id,
         )
         if not message_text or not message_text.strip():
-            message_text = audio_extracted.get("transcript") or "Audio de consulta de evento"
+            message_text = audio_extracted.get("transcript")
+            understood = any(audio_extracted.get(k) not in (None, "") for k in _BOOKING_FIELDS)
+            if not (message_text or "").strip():
+                message_text = "🎤 Audio" if understood else AUDIO_NOT_UNDERSTOOD
 
     clean_text = (message_text or "").strip()
     if not clean_text:
@@ -2256,20 +2465,23 @@ def process_assistant_turn(
         _purge_stale_reservation_state(db, conversation)
 
     # Registrar el mensaje entrante del cliente
-    now_iso = datetime.utcnow().isoformat()
-    msgs = list(conversation.messages or [])
-    msgs.append(
-        {
-            "id": uuid.uuid4().hex[:12],
-            "sender": "client",
-            "text": clean_text,
-            "media_type": media_type,
-            "created_at": now_iso,
-            "booking_link_token": None,
-        }
-    )
-    conversation.messages = msgs
-    conversation.last_message_at = datetime.utcnow()
+    append_message(conversation, "client", clean_text, media_type)
+    client_message_id = conversation.messages[-1]["id"]
+    # Se guarda ya: el músico lo ve de inmediato y, mientras se prepara la respuesta, el chat no queda bloqueado.
+    db.commit()
+
+    def finish(reply_text: str, link: BookingLink | None, **extra: Any) -> bool:
+        """Guarda la respuesta. False si el músico contestó antes: entonces no se envía nada."""
+        if channel_type == "whatsapp" and _musician_wrote_meanwhile(conversation, client_message_id):
+            if get_or_create_whatsapp_channel(db, user).auto_pause_on_human_reply:
+                if conversation.status != "needs_musician":
+                    pause_for_musician_takeover(conversation)
+                db.commit()
+                return False
+        append_message(conversation, "assistant", reply_text, booking_link_token=link.token if link else None, **extra)
+        db.commit()
+        db.refresh(conversation)
+        return True
 
     # 3. En WhatsApp, verificar si el número está bloqueado o si el chat está pausado o derivado al músico
     if channel_type == "whatsapp":
@@ -2352,6 +2564,16 @@ def process_assistant_turn(
                 "booking_link": None,
             }
 
+    if clean_text == AUDIO_NOT_UNDERSTOOD:
+        sent = finish(AUDIO_NOT_UNDERSTOOD_REPLY, None)
+        return {
+            "conversation": conversation,
+            "profile": profile,
+            "reply": AUDIO_NOT_UNDERSTOOD_REPLY if sent else None,
+            "quote": None,
+            "booking_link": None,
+        }
+
     # Extraer coordenadas GPS de pines de WhatsApp o enlaces de Google Maps antes de ambos motores
     _gps_match = re.search(
         r"(?:[?&](?:q|ll)=|@)(-?\d{1,2}\.\d{3,8})\s*,\s*(-?\d{1,3}\.\d{3,8})",
@@ -2365,6 +2587,7 @@ def process_assistant_turn(
             reconcile_changes(_before, _ext, {"event_lat": _lat_v, "event_lng": _lng_v})
             conversation.extracted_data = _ext
 
+    round_before = int((conversation.extracted_data or {}).get("discount_round") or 0)
     agent_failed = False
     # 3b. Motor con memoria y herramientas (opcional, `ASSISTANT_ENGINE=agent`). Si no hay clave ni cupo, si falla o si
     #     la respuesta no pasa la validación, el turno lo atiende el motor por reglas de más abajo, como siempre.
@@ -2390,26 +2613,11 @@ def process_assistant_turn(
         agent_failed = agent_res is None
         if agent_res is not None:
             agent_link = agent_res.get("booking_link")
-            msgs = list(conversation.messages or [])
-            msgs.append(
-                {
-                    "id": uuid.uuid4().hex[:12],
-                    "sender": "assistant",
-                    "text": agent_res["reply"],
-                    "media_type": "text",
-                    "created_at": datetime.utcnow().isoformat(),
-                    "booking_link_token": agent_link.token if agent_link else None,
-                    "trace": agent_res.get("trace"),
-                }
-            )
-            conversation.messages = msgs
-            conversation.last_message_at = datetime.utcnow()
-            db.commit()
-            db.refresh(conversation)
+            sent = finish(agent_res["reply"], agent_link, trace=agent_res.get("trace"))
             return {
                 "conversation": conversation,
                 "profile": profile,
-                "reply": agent_res["reply"],
+                "reply": agent_res["reply"] if sent else None,
                 "quote": agent_res.get("quote"),
                 "booking_link": agent_link,
                 "booking_link_url": agent_res.get("booking_link_url"),
@@ -2453,6 +2661,7 @@ def process_assistant_turn(
     # 5. Verificar disponibilidad si ya tenemos fecha y hora
     availability_ok: bool | None = None
     availability_reason: str | None = None
+    own_booking: Booking | None = None
     ev_date_obj: date | None = None
     st_time_obj: time | None = None
     et_time_obj: time | None = None
@@ -2489,25 +2698,36 @@ def process_assistant_turn(
             st_time_obj,
             et_time_obj,
         )
+        if not availability_ok:
+            own_booking = client_own_booking(
+                db,
+                profile=profile,
+                conversation=conversation,
+                event_date=ev_date_obj,
+                start_time=st_time_obj,
+                end_time=et_time_obj,
+            )
 
     # 5b. «¿Hay algo más económico?»: primero se ofrece el paquete inmediatamente más barato; sin uno, se
     #     aplica el descuento máximo que configuró el músico (si lo hay).
     extra_note: str | None = None
+    asks_discount = bool(newly_extracted.get("requested_discount"))
     if asked_cheaper:
-        packages = list(config.packages or []) or _default_packages_for_profile(profile)
-        base_price = calculate_smart_quote(
+        option = cheaper_option(
             profile,
             config,
             members_count=current_data.get("members_count"),
             duration_hours=current_data.get("duration_hours"),
-        )["base_price"]
-        cheaper = [p for p in packages if float(p.get("price") or 0) < base_price]
-        if cheaper:
-            option = max(cheaper, key=lambda p: float(p.get("price") or 0))
-            current_data["members_count"] = int(option.get("members_count") or 1)
-            extra_note = f"Para algo más económico te propongo *{option.get('name')}*."
+        )
+        if option:
+            current_data["members_count"] = option["members_count"]
+            extra_note = f"Para algo más económico te propongo *{option['package_name']}*."
         elif float(config.max_discount_amount or 0) > 0 or float(config.max_discount_percent or 0) > 0:
-            current_data["requested_discount"] = True
+            asks_discount = True
+    if asks_discount:
+        current_data["requested_discount"] = True
+        # Desde lo guardado antes de este mensaje: si el motor con herramientas ya lo contó y falló, no se cuenta dos veces.
+        current_data["discount_round"] = round_before + 1
 
     # 5b. Si hay anillos de cobertura configurados pero falta lat/lng, intentar geocodificar con Google Maps
     has_rings = bool(
@@ -2578,7 +2798,10 @@ def process_assistant_turn(
         start_time=st_time_obj,
         event_date=ev_date_obj,
         requested_discount=bool(current_data.get("requested_discount")),
+        discount_round=int(current_data.get("discount_round") or 0),
     )
+    if asks_discount and extra_note is None and not quote["discount_applied"] and quote.get("negotiation_note"):
+        extra_note = _no_discount_yet_note(config)
     current_data["calculated_price"] = quote["final_price"]
     current_data["quote_summary"] = quote["summary"]
     conversation.extracted_data = current_data
@@ -2593,6 +2816,9 @@ def process_assistant_turn(
         event_date=ev_date_obj,
     )
     handoff_reason = OUT_OF_COVERAGE_REASON if quote.get("out_of_coverage") else rules_reason
+    if own_booking is not None:
+        handoff_reason = rules_reason = None  # ya reservó y pagó ese show: no hay nada que derivar
+        quote["out_of_coverage"] = False
     # El músico ya vio esta derivación y reactivó la IA: una pregunta suelta se contesta sin volver a derivar.
     handoff_seen = bool(
         handoff_reason
@@ -2653,6 +2879,7 @@ def process_assistant_turn(
         extra_note=extra_note,
         escalation_note=rules_reason if not quote.get("out_of_coverage") else None,
         handoff_seen=handoff_seen,
+        own_booking=own_booking,
         carries_booking_data=any(
             newly_extracted.get(k) for k in ("event_date", "start_time", "location_address", "location_city", "date_conflict")
         ),
@@ -2661,27 +2888,12 @@ def process_assistant_turn(
         allow_model=not agent_failed,
     )
 
-    msgs = list(conversation.messages or [])
-    msgs.append(
-        {
-            "id": uuid.uuid4().hex[:12],
-            "sender": "assistant",
-            "text": reply_text,
-            "media_type": "text",
-            "created_at": datetime.utcnow().isoformat(),
-            "booking_link_token": booking_link.token if booking_link else None,
-        }
-    )
-    conversation.messages = msgs
-    conversation.last_message_at = datetime.utcnow()
-
-    db.commit()
-    db.refresh(conversation)
+    sent = finish(reply_text, booking_link)
 
     return {
         "conversation": conversation,
         "profile": profile,
-        "reply": reply_text,
+        "reply": reply_text if sent else None,
         "quote": quote,
         "booking_link": booking_link,
         "booking_link_url": booking_link_url,

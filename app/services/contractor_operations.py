@@ -266,12 +266,12 @@ def build_contractor_operations(
 
         if complaint and complaint.status != BookingComplaintStatus.settled:
             status_label = {
-                BookingComplaintStatus.open: "Disputa abierta",
+                BookingComplaintStatus.open: "Reclamo abierto",
                 BookingComplaintStatus.musician_accepted:
-                    "Disputa: el músico aceptó",
+                    "Reclamo: el músico aceptó",
                 BookingComplaintStatus.musician_responded:
-                    "Disputa: respuesta del músico",
-            }.get(complaint.status, "Disputa en curso")
+                    "Reclamo: respuesta del músico",
+            }.get(complaint.status, "Reclamo en curso")
             items.append(
                 _base_item(
                     id=f"dispute:{complaint.id}",
@@ -282,7 +282,7 @@ def build_contractor_operations(
                     direction="none",
                     title=status_label,
                     subtitle=(complaint.reason[:140] if complaint.reason else None),
-                    cta_label="Ver disputa",
+                    cta_label="Ver reclamo",
                     occurred_at=_safe_occurred_at(
                         complaint.updated_at, complaint.created_at
                     ),
@@ -377,7 +377,7 @@ def build_contractor_operations(
         status_hint = {
             PaymentStatus.initiated: "Pago sin confirmar",
             PaymentStatus.retained: "Pago protegido",
-            PaymentStatus.released: "Pagado al artista",
+            PaymentStatus.released: "Pagado al músico",
             PaymentStatus.refunded: "Reembolsado",
             PaymentStatus.failed: "No se cobró",
             PaymentStatus.rejected: "Rechazado, no se cobró",
@@ -505,7 +505,7 @@ def build_contractor_operations(
                 complaint.refund_rejection_reason
                 or "Rechazaste el comprobante. El admin debe volver a transferir."
             )
-            cta = "Ver disputa"
+            cta = "Ver reclamo"
             total_refund_pending += refund_dec
         else:
             # awaiting_transfer / none
@@ -515,7 +515,7 @@ def build_contractor_operations(
                 f"Liquidación definida por S/ {refund_amount:.2f}. "
                 f"El admin aún debe enviar el comprobante."
             )
-            cta = "Ver disputa"
+            cta = "Ver reclamo"
             total_refund_pending += refund_dec
 
         items.append(

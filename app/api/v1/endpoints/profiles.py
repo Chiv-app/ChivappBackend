@@ -56,7 +56,7 @@ from app.services.profile_validation import (
     validate_contractor_profile,
     validate_musician_profile,
 )
-from app.services.profile_visibility import is_musician_listed_publicly
+from app.services.profile_visibility import is_musician_listed_publicly, musician_listed_sql_filters
 from app.services.musician_profiles import (
     MAX_PROFILES_PER_USER,
     PERSON_FIELDS,
@@ -401,6 +401,7 @@ def list_musician_profiles(
                 MusicianProfile.is_ensemble_only.is_(False),
                 User.is_verified.is_(True),
                 User.is_active.is_(True),
+                *musician_listed_sql_filters(),
             )
         )
         total = base_query.count()
@@ -633,7 +634,7 @@ def create_musician_profile(
         if not stage_name:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="El nombre de artista es obligatorio",
+                detail="El nombre artístico es obligatorio",
             )
         data["stage_name"] = stage_name
         data["slug"] = next_available_musician_slug(db, stage_name)
@@ -917,7 +918,7 @@ def update_musician_profile(
             else:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="El nombre de artista es obligatorio",
+                    detail="El nombre artístico es obligatorio",
                 )
 
     from app.api.profile_helpers import NON_DEMOTING_FIELDS, _profile_values_equal
@@ -1136,7 +1137,7 @@ def get_my_contractor_profile(
     if current_user.role != UserRole.contractor:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Solo los contratistas pueden acceder a su perfil",
+            detail="Solo los clientes pueden acceder a su perfil",
         )
     profile = _get_contractor_profile_or_404(db, current_user)
     if profile.status != ProfileStatus.published and auto_verify_contractor_profile_if_complete(db, profile):
@@ -1155,7 +1156,7 @@ def get_my_contractor_profile_status(
     db: Session = Depends(deps.get_db),
 ):
     if current_user.role != UserRole.contractor:
-        raise HTTPException(status_code=403, detail="Solo los contratistas pueden acceder")
+        raise HTTPException(status_code=403, detail="Solo los clientes pueden acceder")
     profile = _get_contractor_profile_or_404(db, current_user)
     if profile.status != ProfileStatus.published and auto_verify_contractor_profile_if_complete(db, profile):
         db.commit()
@@ -1173,7 +1174,7 @@ def submit_contractor_profile(
     db: Session = Depends(deps.get_db),
 ):
     if current_user.role != UserRole.contractor:
-        raise HTTPException(status_code=403, detail="Solo los contratistas pueden enviar su perfil")
+        raise HTTPException(status_code=403, detail="Solo los clientes pueden enviar su perfil")
 
     profile = _get_contractor_profile_or_404(db, current_user)
     validation = validate_contractor_profile(profile)
@@ -1188,7 +1189,7 @@ def submit_contractor_profile(
     profile.submitted_at = profile.submitted_at or now
     profile.published_at = now
     profile.rejection_reason = None
-    current_user.is_verified = True
+    current_user.enable_account()
     db.commit()
     db.refresh(profile)
     return profile
@@ -1218,7 +1219,7 @@ def create_contractor_profile(
     if existing:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="El perfil de contratista ya existe. Debes actualizarlo.",
+            detail="El perfil de cliente ya existe. Debes actualizarlo.",
         )
 
     if payload.id_document_url:

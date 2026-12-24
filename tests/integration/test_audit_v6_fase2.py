@@ -62,7 +62,7 @@ def _seed_parties_and_booking(
         email=f"con_f2_{suffix}@test.com",
         password_hash=hash_password("Pass1234!"),
         role=UserRole.contractor,
-        fullname="Contratista Fase2",
+        fullname="Cliente Fase2",
         is_verified=True,
         is_active=True,
     )
@@ -560,7 +560,7 @@ def test_bug5_08_force_complete_requires_48h_and_no_open_complaint(
         headers=headers,
     )
     assert r_with_complaint.status_code == 400
-    assert "queja abierta" in r_with_complaint.json()["detail"]
+    assert "reclamo abierto" in r_with_complaint.json()["detail"]
 
     # 3. Al resolver la queja -> 200
     complaint.status = BookingComplaintStatus.settled

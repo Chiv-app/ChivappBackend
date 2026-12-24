@@ -717,6 +717,8 @@ def test_sec2_09_unpaid_booking_does_not_block_public_search_availability(client
         stage_name="Mariachi Disponible 209",
         slug="mariachi-disponible-209",
         status=ProfileStatus.published,
+        location_city="Lima",
+        price_per_event=500,
     )
     contractor = ContractorProfile(user_id=c_user.id)
     db_session.add_all([musician, contractor])
@@ -809,7 +811,7 @@ def test_sec2_10_sec2_11_sec2_12_verify_email_revokes_sessions_and_otp_cooldown(
 def _create_musician_for_link(db):
     u = User(
         email="m.link.sec211@example.com",
-        fullname="Músico Link",
+        fullname="Músico Enlace",
         role=UserRole.musician,
         is_active=True,
         is_verified=True,
@@ -819,7 +821,7 @@ def _create_musician_for_link(db):
     db.flush()
     p = MusicianProfile(
         user_id=u.id,
-        stage_name="Mariachi Link 211",
+        stage_name="Mariachi Enlace 211",
         slug="mariachi-link-211",
         status=ProfileStatus.published,
         signature_image_url="/uploads/private/firma-link-211.png",

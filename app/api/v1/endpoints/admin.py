@@ -384,6 +384,9 @@ def update_user(
                     detail="Debes indicar un motivo (mínimo 5 caracteres) para desverificar esta cuenta.",
                 )
             unverified_reason = clean_reason
+            user.access_revoked_at = datetime.utcnow()
+        elif payload.is_verified:
+            user.access_revoked_at = None
         user.is_verified = payload.is_verified
     if payload.is_active is not None:
         user.is_active = payload.is_active
@@ -549,7 +552,7 @@ def get_contractor_admin_detail(
         .first()
     )
     if not profile:
-        raise HTTPException(status_code=404, detail="Perfil de contratista no encontrado")
+        raise HTTPException(status_code=404, detail="Perfil de cliente no encontrado")
     return _contractor_admin_out(profile)
 
 
@@ -732,7 +735,7 @@ def approve_contractor_profile(
     contractor_uuid = parse_uuid(contractor_id, "contractor_id")
     profile = db.query(ContractorProfile).filter(ContractorProfile.id == contractor_uuid).first()
     if not profile:
-        raise HTTPException(status_code=404, detail="Perfil de contratista no encontrado")
+        raise HTTPException(status_code=404, detail="Perfil de cliente no encontrado")
     if profile.status not in {ProfileStatus.pending_review, ProfileStatus.rejected}:
         raise HTTPException(status_code=400, detail="El perfil no puede aprobarse en este estado")
 
@@ -749,6 +752,7 @@ def approve_contractor_profile(
     profile.status = ProfileStatus.published
     profile.published_at = datetime.utcnow()
     profile.rejection_reason = None
+    profile.user.access_revoked_at = None
     profile.user.is_verified = True
     notify_profile_approved(
         db,
@@ -788,7 +792,7 @@ def reject_contractor_profile(
     contractor_uuid = parse_uuid(contractor_id, "contractor_id")
     profile = db.query(ContractorProfile).filter(ContractorProfile.id == contractor_uuid).first()
     if not profile:
-        raise HTTPException(status_code=404, detail="Perfil de contratista no encontrado")
+        raise HTTPException(status_code=404, detail="Perfil de cliente no encontrado")
     if profile.status not in {
         ProfileStatus.pending_review,
         ProfileStatus.published,
@@ -847,7 +851,7 @@ def moderate_contractor_profile(
     contractor_uuid = parse_uuid(contractor_id, "contractor_id")
     profile = db.query(ContractorProfile).filter(ContractorProfile.id == contractor_uuid).first()
     if not profile:
-        raise HTTPException(404, "Perfil de contratista no encontrado")
+        raise HTTPException(404, "Perfil de cliente no encontrado")
 
     clean_reason = (payload.reason or "").strip()
     if len(clean_reason) < 5:
@@ -1412,7 +1416,7 @@ def force_complete_booking_admin(
     if open_complaint is not None:
         raise HTTPException(
             400,
-            "No se puede forzar el cierre mientras exista una queja abierta sobre la reserva.",
+            "No se puede forzar el cierre mientras exista un reclamo abierto sobre la reserva.",
         )
 
     prev_status = booking.status.value
@@ -1935,6 +1939,7 @@ def list_admin_settlements(
                 ),
                 retained_total=retained,
                 released_total=released,
+                is_direct=booking.payment_mode == "direct",
                 retained_gross=retained_gross,
                 released_gross=released_gross,
                 platform_fee_on_retained=fee_portion_from_gross(
@@ -1998,7 +2003,7 @@ def export_admin_settlements(
         "Titular Cuenta",
         "Documento Titular (DNI/RUC)",
         "Email Mercado Pago",
-        "Contratante",
+        "Cliente",
         "Retiro solicitado",
     ])
 
@@ -2075,6 +2080,68 @@ def _record_single_payout(
         reference=reference,
         evidence_url=evidence_url,
         notes=None,
+    )
+
+
+def _close_direct_complaint(db: Session, booking: Booking, complaint, body: AdminSettleBooking, admin: User):
+    """Cierra un reclamo de pago directo: Chivapp nunca tuvo ese dinero, así que no hay nada que repartir."""
+    from datetime import datetime
+
+    from app.models.booking_complaint import REFUND_STATUS_NONE, BookingComplaintStatus
+    from app.schemas.settlement import AdminSettlementOut
+    from app.services.booking_notifications import notify_user
+    from app.services.settlement import serialize_complaint, settlement_state_for_booking
+
+    if body.musician_amount > 0 or body.contractor_refund > 0:
+        raise HTTPException(400, "El pago fue directo entre el cliente y el músico: no hay montos que repartir.")
+    if not (body.notes or "").strip():
+        raise HTTPException(400, "Escribe cómo se resolvió el caso antes de cerrarlo.")
+    complaint.admin_musician_amount = 0
+    complaint.admin_contractor_refund = 0
+    complaint.admin_notes = body.notes.strip()
+    complaint.settled_by_admin_id = admin.id
+    complaint.refund_status = REFUND_STATUS_NONE
+    complaint.settled_at = datetime.utcnow()
+    complaint.status = BookingComplaintStatus.settled
+
+    musician = db.get(MusicianProfile, booking.musician_id)
+    contractor = db.get(ContractorProfile, booking.contractor_id)
+    for profile in (musician, contractor):
+        user = db.get(User, profile.user_id) if profile else None
+        if user is not None:
+            notify_user(
+                db,
+                user=user,
+                type="booking_settled",
+                title="Reclamo cerrado",
+                message=(
+                    "Revisamos el caso y lo cerramos. El pago fue directo entre el cliente y el músico, "
+                    "así que cualquier devolución la coordinan ustedes."
+                ),
+                booking_id=str(booking.id),
+            )
+    record_admin_audit(
+        db,
+        admin_user=admin,
+        action="settlement.close_direct_complaint",
+        target_type="booking",
+        target_id=str(booking.id),
+        after_state={"notes": complaint.admin_notes},
+    )
+    db.commit()
+    return AdminSettlementOut(
+        booking_id=booking.id,
+        event_type=booking.event_type,
+        event_date=booking.event_date,
+        location_city=booking.location_city,
+        price_agreed=float(booking.price_agreed) if booking.price_agreed is not None else None,
+        retained_total=0,
+        released_total=0,
+        is_direct=True,
+        musician_id=booking.musician_id,
+        booking_status=booking.status.value,
+        settlement_state=settlement_state_for_booking(booking, complaint, 0, 0),
+        complaint=serialize_complaint(complaint),
     )
 
 
@@ -2168,7 +2235,9 @@ def settle_admin_booking(
     )
     retained_gross = retained_total_for_booking(db, booking.id)
     if retained_gross <= 0:
-        raise HTTPException(400, "No hay fondos retenidos para liquidar")
+        if complaint is None or complaint.status == BookingComplaintStatus.settled or booking.payment_mode != "direct":
+            raise HTTPException(400, "No hay fondos retenidos para liquidar")
+        return _close_direct_complaint(db, booking, complaint, body, current_user)
 
     musician_pool = float(
         musician_portion_of_paid(booking, Decimal(str(retained_gross)))
@@ -2188,7 +2257,7 @@ def settle_admin_booking(
             complaint.status == BookingComplaintStatus.settled
             and complaint.refund_status != REFUND_STATUS_NEEDS_ATTENTION
         ):
-            raise HTTPException(400, "La queja ya fue liquidada")
+            raise HTTPException(400, "El reclamo ya fue liquidado")
 
         complaint.admin_musician_amount = body.musician_amount
         complaint.admin_contractor_refund = body.contractor_refund
@@ -2205,7 +2274,7 @@ def settle_admin_booking(
     elif body.contractor_refund > 0:
         raise HTTPException(
             400,
-            "Sin queja no aplica reembolso al contratista. Desembolsa el total al músico.",
+            "Sin reclamo no aplica reembolso al cliente. Desembolsa el total al músico.",
         )
 
     try:
@@ -2581,11 +2650,11 @@ def send_admin_refund_transfer(
         .first()
     )
     if not complaint or complaint.status != BookingComplaintStatus.settled:
-        raise HTTPException(400, "La queja debe estar liquidada primero")
+        raise HTTPException(400, "El reclamo debe estar liquidado primero")
 
     refund_amount = complaint_refund_amount(complaint)
     if refund_amount <= 0:
-        raise HTTPException(400, "Esta liquidación no incluye devolución al contratista")
+        raise HTTPException(400, "Esta liquidación no incluye devolución al cliente")
 
     rs = complaint.refund_status or REFUND_STATUS_AWAITING_TRANSFER
     if rs not in {
@@ -2595,7 +2664,7 @@ def send_admin_refund_transfer(
     }:
         raise HTTPException(
             400,
-            "La devolución ya fue enviada o completada. Espera la validación del contratista.",
+            "La devolución ya fue enviada o completada. Espera la validación del cliente.",
         )
 
     evidence = (body.evidence_url or "").strip()
@@ -2770,7 +2839,7 @@ def get_admin_activity(
                 AdminActivityItem(
                     id=str(profile.id),
                     type="contractor_submitted",
-                    title=f"Perfil contratista enviado: {profile.user.fullname}",
+                    title=f"Perfil cliente enviado: {profile.user.fullname}",
                     subtitle=profile.user.email,
                     href="/admin/contractors?status=pending_review",
                     created_at=profile.submitted_at,
@@ -3186,6 +3255,7 @@ def run_maintenance_sweep(
     from app.models.booking_link import BookingLink, BookingLinkStatus
     from app.services.booking_lifecycle import (
         expire_stale_booking_links,
+        QUOTE_STAGE_STATUSES,
         expire_stale_quote_bookings,
         is_review_grace_period_expired,
     )
@@ -3202,7 +3272,7 @@ def run_maintenance_sweep(
         db.query(Booking)
         .filter(
             Booking.status.in_(
-                [BookingStatus.accepted, BookingStatus.contract_pending]
+                QUOTE_STAGE_STATUSES
             )
         )
         .all()

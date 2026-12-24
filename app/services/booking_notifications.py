@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
+from app.core.timezone import clock_12h
 from app.models.notification import Notification
 from app.models.user import User, UserRole
 
@@ -126,7 +127,7 @@ def notify_booking_created(db: Session, musician_user: User, booking_id: str) ->
         user=musician_user,
         type="booking_requested",
         title="Nueva solicitud de cotización",
-        message="Un contratista te envió una solicitud de cotización. Revísala y responde con tu cotización.",
+        message="Un cliente te envió una solicitud de cotización. Revísala y responde con tu cotización.",
         booking_id=booking_id,
     )
 
@@ -156,7 +157,7 @@ def notify_booking_created(db: Session, musician_user: User, booking_id: str) ->
                 else "Por coordinar"
             )
             event_time_str = (
-                booking.start_time.strftime("%H:%M")
+                clock_12h(booking.start_time)
                 if booking.start_time
                 else "Por coordinar"
             )
@@ -260,7 +261,7 @@ def notify_booking_updated(db: Session, musician_user: User, booking_id: str) ->
         user=musician_user,
         type="booking_updated",
         title="Solicitud actualizada",
-        message="El contratista actualizó los detalles de la solicitud. Revísala antes de cotizar.",
+        message="El cliente actualizó los detalles de la solicitud. Revísala antes de cotizar.",
         booking_id=booking_id,
     )
 
@@ -386,7 +387,7 @@ def notify_booking_quote_accepted(db: Session, musician_user: User, booking_id: 
         user=musician_user,
         type="booking_quote_accepted",
         title="Cotización aceptada",
-        message="El contratista aceptó tu cotización. El contrato está listo para su revisión.",
+        message="El cliente aceptó tu cotización. El contrato está listo para su revisión.",
         booking_id=booking_id,
     )
 
@@ -518,7 +519,7 @@ def notify_payment_validated(
         user=musician_user,
         type="payment_validated",
         title="Reserva confirmada",
-        message="El pago del contratista fue confirmado. La reserva quedó confirmada.",
+        message="El pago del cliente fue confirmado. La reserva quedó confirmada.",
         booking_id=booking_id,
     )
 
@@ -591,7 +592,7 @@ def notify_payment_rejected(
         user=musician_user,
         type="payment_rejected",
         title="Pago rechazado",
-        message="El pago de tu contratista no pudo completarse.",
+        message="El pago de tu cliente no pudo completarse.",
         booking_id=booking_id,
     )
 
@@ -668,7 +669,7 @@ def notify_booking_change_requested(
         user=musician_user,
         type="booking_change_requested",
         title="Cambio solicitado en la reserva",
-        message="El contratista propuso cambios (ubicación u otros detalles). Revísalos y acepta o rechaza.",
+        message="El cliente propuso cambios (ubicación u otros detalles). Revísalos y acepta o rechaza.",
         booking_id=booking_id,
     )
 
@@ -748,7 +749,7 @@ def notify_live_location_requested(
         "leader": "El músico líder",
         "member": "Un integrante",
         "musician": "El músico",
-        "contractor": "El contratista",
+        "contractor": "El cliente",
     }.get(from_party, "Un participante")
     notify_user(
         db,
@@ -770,7 +771,7 @@ def notify_live_location_sharing(
         "leader": "El músico líder",
         "member": "Un integrante",
         "musician": "El músico",
-        "contractor": "El contratista",
+        "contractor": "El cliente",
     }.get(from_party, "Un participante")
     notify_user(
         db,
@@ -815,7 +816,7 @@ def notify_booking_rejected(
     *,
     by_role: str,
 ) -> None:
-    role_label = "músico" if by_role == "musician" else ("administrador" if by_role == "admin" else "contratista")
+    role_label = "músico" if by_role == "musician" else ("administrador" if by_role == "admin" else "cliente")
     notify_user(
         db,
         user=target_user,
@@ -869,7 +870,7 @@ def notify_booking_cancelled(
     *,
     by_role: str,
 ) -> None:
-    role_label = "músico" if by_role == "musician" else ("administrador" if by_role == "admin" else "contratista")
+    role_label = "músico" if by_role == "musician" else ("administrador" if by_role == "admin" else "cliente")
     notify_user(
         db,
         user=target_user,
@@ -924,7 +925,7 @@ def notify_profile_submitted(
     profile_id: str,
     display_name: str,
 ) -> None:
-    role_label = "músico" if profile_role == "musician" else "contratista"
+    role_label = "músico" if profile_role == "musician" else "cliente"
     notify_user(
         db,
         user=user,
@@ -957,7 +958,7 @@ def notify_profile_approved(
     profile_role: str,
     profile_id: str,
 ) -> None:
-    role_label = "músico" if profile_role == "musician" else "contratista"
+    role_label = "músico" if profile_role == "musician" else "cliente"
     notify_user(
         db,
         user=user,
@@ -1009,7 +1010,7 @@ def notify_profile_rejected(
     profile_id: str,
     reason: str,
 ) -> None:
-    role_label = "músico" if profile_role == "musician" else "contratista"
+    role_label = "músico" if profile_role == "musician" else "cliente"
     notify_user(
         db,
         user=user,
@@ -1070,7 +1071,7 @@ def notify_profile_needs_resubmit(
     profile_id: str,
     reason: str | None = None,
 ) -> None:
-    role_label = "músico" if profile_role == "musician" else "contratista"
+    role_label = "músico" if profile_role == "musician" else "cliente"
     message = (
         f"Tu perfil requiere correcciones y una nueva revisión: {reason}"
         if reason
@@ -1126,7 +1127,7 @@ def notify_profile_unpublished(
     profile_id: str,
     reason: str,
 ) -> None:
-    role_label = "músico" if profile_role == "musician" else "contratista"
+    role_label = "músico" if profile_role == "musician" else "cliente"
     notify_user(
         db,
         user=user,
@@ -1216,15 +1217,15 @@ def notify_complaint_opened(db: Session, musician_user: User, booking_id: str) -
         db,
         user=musician_user,
         type="booking_complaint_opened",
-        title="Queja sobre un show finalizado",
-        message="El contratista registró una queja. Revisa el detalle y acepta o presenta tu descargo.",
+        title="Reclamo sobre un show finalizado",
+        message="El cliente registró un reclamo. Revisa el detalle y acepta o presenta tu descargo.",
         booking_id=booking_id,
     )
     notify_admins(
         db,
         type="booking_complaint_opened",
-        title="Nueva queja de reserva",
-        message="Un contratista abrió una queja. Espera las respuestas antes de liquidar.",
+        title="Nuevo reclamo de reserva",
+        message="Un cliente abrió un reclamo. Espera las respuestas antes de liquidar.",
         meta={"booking_id": booking_id},
     )
 
@@ -1240,9 +1241,9 @@ def notify_complaint_musician_update(
         db,
         user=contractor_user,
         type="booking_complaint_musician_update",
-        title="El músico respondió la queja" if not accepted else "El músico aceptó la queja",
+        title="El músico respondió el reclamo" if not accepted else "El músico aceptó el reclamo",
         message=(
-            "El músico aceptó la queja. El admin definirá los montos al liquidar."
+            "El músico aceptó el reclamo. El admin definirá los montos al liquidar."
             if accepted
             else "El músico presentó su descargo. El admin revisará y liquidará."
         ),
@@ -1251,7 +1252,7 @@ def notify_complaint_musician_update(
     notify_admins(
         db,
         type="booking_complaint_musician_update",
-        title="Queja lista para liquidar",
+        title="Reclamo listo para liquidar",
         message="Ambas partes ya respondieron. Define montos y liquida desde Tesorería.",
         meta={"booking_id": booking_id, "accepted": accepted},
     )
@@ -1267,7 +1268,7 @@ def notify_settlement_completed(
     contractor_refund: float,
 ) -> None:
     from datetime import datetime
-    from app.core.timezone import now_peru_naive
+    from app.core.timezone import clock_12h, now_peru_naive
 
     paid_date_str = now_peru_naive().strftime("%d/%m/%Y")
     notify_user(
@@ -1311,7 +1312,7 @@ def notify_settlement_completed(
             type="booking_settled_refund",
             title="Devolución pendiente de transferencia",
             message=(
-                f"El admin liquidó la disputa con una devolución de "
+                f"El admin liquidó el reclamo con una devolución de "
                 f"S/ {contractor_refund:.2f}. Cuando envíen el comprobante "
                 f"deberás validarlo."
             ),
@@ -1440,7 +1441,7 @@ def notify_refund_validated(
             type="booking_refund_validated",
             title="Devolución confirmada",
             message=(
-                f"El contratista validó la devolución de S/ {amount:.2f}."
+                f"El cliente validó la devolución de S/ {amount:.2f}."
             ),
             meta={"booking_id": booking_id, "amount": amount},
         )
@@ -1451,7 +1452,7 @@ def notify_refund_validated(
             type="booking_refund_rejected",
             title="Devolución rechazada",
             message=(
-                f"El contratista rechazó el comprobante de S/ {amount:.2f}."
+                f"El cliente rechazó el comprobante de S/ {amount:.2f}."
                 f"{detail} Debes volver a transferir."
             ),
             meta={"booking_id": booking_id, "amount": amount, "reason": reason},

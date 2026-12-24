@@ -13,7 +13,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.core.timezone import PERU_TIMEZONE, combine_peru_datetime, now_peru
+from app.core.timezone import clock_12h, PERU_TIMEZONE, combine_peru_datetime, now_peru
 from app.models.booking import Booking, BookingStatus
 from app.models.contractor_profile import ContractorProfile
 from app.models.musician_profile import MusicianProfile
@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 MAX_DAYS_AHEAD = 730
 
-ROLE_LABEL = {"contractor": "El cliente", "musician": "El artista"}
+ROLE_LABEL = {"contractor": "El cliente", "musician": "El músico"}
 
 
 def _naive_utc(value: datetime) -> datetime:
@@ -74,8 +74,8 @@ def _lock_person_calendar(db: Session, booking: Booking) -> None:
 
 
 def format_schedule(event_date: date, start: time, end: time | None = None) -> str:
-    text = f"{event_date.strftime('%d/%m/%Y')}, {start.strftime('%H:%M')}"
-    return f"{text} a {end.strftime('%H:%M')}" if end else text
+    text = f"{event_date.strftime('%d/%m/%Y')}, {clock_12h(start)}"
+    return f"{text} a {clock_12h(end)}" if end else text
 
 
 def refund_note(booking: Booking) -> str:
@@ -114,7 +114,7 @@ def why_not_reschedulable(booking: Booking) -> str | None:
 
 
 def assert_new_schedule(
-    db: Session, booking: Booking, event_date: date, start: time, end: time | None
+    db: Session, booking: Booking, event_date: date, start: time, end: time | None, *, by_musician: bool
 ) -> None:
     from app.services.availability_match import assert_musician_available
 
@@ -132,7 +132,13 @@ def assert_new_schedule(
     if (event_date, start, end) == (booking.event_date, booking.start_time, booking.end_time):
         raise HTTPException(400, "Elige una fecha u hora distinta a la actual.")
     assert_musician_available(
-        db, booking.musician_id, event_date, start, end_time=end, exclude_booking_id=booking.id
+        db,
+        booking.musician_id,
+        event_date,
+        start,
+        end_time=end,
+        exclude_booking_id=booking.id,
+        respect_published_hours=not by_musician,
     )
 
 
@@ -140,11 +146,13 @@ def check_schedule(
     db: Session, booking: Booking, viewer: User, event_date: date, start: time, end: time | None
 ) -> dict:
     """Disponibilidad de una fecha antes de enviarla. No guarda nada."""
+    from app.services.availability_match import outside_published_hours
+
     end = resolve_end_time(booking, start, end)
     reason = why_not_reschedulable(booking)
     if reason is None:
         try:
-            assert_new_schedule(db, booking, event_date, start, end)
+            assert_new_schedule(db, booking, event_date, start, end, by_musician=viewer.role == UserRole.musician)
         except HTTPException as exc:
             reason = str(exc.detail)
     return {
@@ -157,6 +165,10 @@ def check_schedule(
             viewer.role == UserRole.musician
             and reason is None
             and _google_busy(viewer, booking, event_date, start, end)
+        ),
+        "outside_hours": (
+            viewer.role == UserRole.musician
+            and outside_published_hours(db, booking.musician_id, event_date, start) is not None
         ),
     }
 
@@ -219,7 +231,7 @@ def propose(
         )
 
     _lock_person_calendar(db, booking)
-    assert_new_schedule(db, booking, event_date, start_time, end_time)
+    assert_new_schedule(db, booking, event_date, start_time, end_time, by_musician=role == "musician")
 
     clear_pending_changes(booking)
     booking.pending_event_date = event_date
@@ -234,7 +246,7 @@ def propose(
     before = format_schedule(booking.event_date, booking.start_time, booking.end_time)
     after = format_schedule(event_date, start_time, end_time)
     other = "contractor" if role == "musician" else "musician"
-    limit = f"{deadline.strftime('%d/%m/%Y')} a las {deadline.strftime('%H:%M')}"
+    limit = f"{deadline.strftime('%d/%m/%Y')} a las {clock_12h(deadline)}"
     _commit_and_notify(
         db,
         booking,
@@ -344,7 +356,8 @@ def decide(
     _lock_person_calendar(db, booking)
     try:
         assert_new_schedule(
-            db, booking, booking.pending_event_date, booking.pending_start_time, booking.pending_end_time
+            db, booking, booking.pending_event_date, booking.pending_start_time, booking.pending_end_time,
+            by_musician=True,  # o la propuso el músico, o la está aceptando
         )
     except HTTPException as exc:
         raise HTTPException(
@@ -642,7 +655,8 @@ def date_change_certificate_lines(booking: Booking) -> list[str]:
         )
 
     def stamp(value: str) -> str:
-        return datetime.fromisoformat(value).astimezone(PERU_TIMEZONE).strftime("%d/%m/%Y %H:%M")
+        local = datetime.fromisoformat(value).astimezone(PERU_TIMEZONE)
+        return f"{local:%d/%m/%Y} {clock_12h(local)}"
 
     lines = ["<b>Constancia de cambio de fecha</b>"]
     for change in accepted:
