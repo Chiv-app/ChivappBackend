@@ -220,6 +220,7 @@ class AgentTurn:
     handed_off: bool = False
     discount_counted: bool = False
     escalation: str | None = None  # motivo por el que las reglas del músico piden derivar
+    calendar_unverified: bool = False  # no se pudo leer su Google Calendar: no se confirma ninguna fecha
     whatsapp_actions: dict[str, Any] = field(default_factory=dict)
 
 
@@ -508,7 +509,7 @@ def _event_end(turn: AgentTurn, start: time | None) -> time | None:
 
 
 def tool_check_availability(turn: AgentTurn, _args: dict[str, Any]) -> dict[str, Any]:
-    from app.services.musician_assistant import check_profile_availability_summary
+    from app.services.musician_assistant import CALENDAR_UNVERIFIED, check_profile_availability_summary
 
     ev_date = _parse_date(turn.state.get("event_date"))
     start = _parse_time(turn.state.get("start_time"))
@@ -516,12 +517,37 @@ def tool_check_availability(turn: AgentTurn, _args: dict[str, Any]) -> dict[str,
         return {"error": "Faltan la fecha y la hora para revisar la agenda.", "missing": _missing(turn)}
     end = _event_end(turn, start)
     ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, end)
+    if reason == CALENDAR_UNVERIFIED:
+        return _calendar_unverified(turn)
     turn.state["availability_ok"] = bool(ok)
     if not ok:
         own = _own_booking(turn, ev_date, start, end)
         if own:
             return own
     return {"disponible": bool(ok), "detalle": reason}
+
+
+def _calendar_unverified(turn: AgentTurn) -> dict[str, Any]:
+    turn.calendar_unverified = True
+    turn.state.pop("availability_ok", None)
+    return {
+        "error": "No se pudo revisar la agenda del músico.",
+        "accion": "No confirmes ni niegues la disponibilidad: llama a handoff_to_musician.",
+    }
+
+
+def _musician_offer(turn: AgentTurn) -> list[float]:
+    """Montos que el músico escribió al cliente después del último enlace: pudo acordar otro precio con él."""
+    amounts: list[float] = []
+    for message in (turn.conversation.messages or [])[-HISTORY_MESSAGES:]:
+        if not isinstance(message, dict):
+            continue
+        if message.get("booking_link_token"):
+            amounts = []
+        elif message.get("sender") == "musician":
+            text_value = str(message.get("text") or "")
+            amounts += assistant_guard.amounts_in(text_value) + assistant_guard.bare_amounts_in(text_value)
+    return amounts
 
 
 def _own_booking(turn: AgentTurn, ev_date: date, start: time, end: time | None) -> dict[str, Any] | None:
@@ -552,15 +578,26 @@ def tool_search_knowledge(turn: AgentTurn, args: dict[str, Any]) -> dict[str, An
 
 def tool_create_booking_link(turn: AgentTurn, _args: dict[str, Any]) -> dict[str, Any]:
     from app.services.musician_assistant import (
+        CALENDAR_UNVERIFIED,
         _create_or_update_prefilled_booking_link,
         check_profile_availability_summary,
     )
+
+    if turn.handed_off:
+        return {"error": "La conversación ya pasó al músico: él enviará el enlace."}
 
     missing = _missing(turn)
     if missing:
         return {"error": "Todavía faltan datos para crear el enlace.", "missing": missing}
     if turn.escalation:
         return {"error": f"{turn.escalation}: lo atiende el músico; usa handoff_to_musician."}
+    if escalation_reason(
+        get_escalation_rules(turn.config),
+        guests_count=turn.state.get("guests_count"),
+        event_date=_parse_date(turn.state.get("event_date")),
+    ):
+        # Aunque el músico haya reactivado la IA, el precio de este evento lo acuerda él.
+        return {"error": "Este evento lo atiende el músico: no crees el enlace. Dile al cliente que él se lo enviará."}
     if turn.quote_result is None or turn.quote_result.get("out_of_coverage"):
         quote_result = tool_quote(turn, {})
         if quote_result.get("fuera_de_cobertura"):
@@ -569,6 +606,8 @@ def tool_create_booking_link(turn: AgentTurn, _args: dict[str, Any]) -> dict[str
     start = _parse_time(turn.state.get("start_time"))
     end = _event_end(turn, start)
     ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, end)
+    if reason == CALENDAR_UNVERIFIED:
+        return _calendar_unverified(turn)
     turn.state["availability_ok"] = bool(ok)
     if not ok:
         own = _own_booking(turn, ev_date, start, end)
@@ -577,6 +616,12 @@ def tool_create_booking_link(turn: AgentTurn, _args: dict[str, Any]) -> dict[str
         return {"error": f"El músico no está libre en ese horario: {reason}"}
     # El precio del enlace siempre sale de una cotización con los datos actuales.
     quote_result = tool_quote(turn, {})
+    offered = _musician_offer(turn)
+    if offered and round(float(turn.quote_result["final_price"]), 2) not in offered:
+        return {
+            "error": "El músico le escribió al cliente otro precio: no crees el enlace ni confirmes un monto. "
+            "Usa handoff_to_musician para que él lo envíe."
+        }
     link = _create_or_update_prefilled_booking_link(
         turn.db,
         profile=turn.profile,
@@ -795,6 +840,17 @@ def build_system_prompt(turn: AgentTurn) -> str:
         for p in (config.packages or [])
         if isinstance(p, dict) and p.get("name")
     )
+    from_musician = [
+        str(m.get("text") or "").strip()[:300]
+        for m in (turn.conversation.messages or [])[-HISTORY_MESSAGES:]
+        if isinstance(m, dict) and m.get("sender") == "musician" and str(m.get("text") or "").strip()
+    ]
+    musician_line = (
+        "Lo que el músico ya le escribió personalmente a este cliente (respétalo y no lo contradigas; si acordó otro "
+        f"precio, usa handoff_to_musician): {' | '.join(f'«{t}»' for t in from_musician[-5:])}\n"
+        if from_musician
+        else ""
+    )
     state = {k: v for k, v in turn.state.items() if v not in (None, "") and k not in {"quote_summary"}}
     frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
     profile_slug = str(getattr(profile, "slug", None) or "").strip()
@@ -828,6 +884,7 @@ def build_system_prompt(turn: AgentTurn) -> str:
         "Usa un solo asterisco para negritas. Nunca incluyas tu razonamiento interno ni notas para ti mismo en la respuesta.\n\n"
         f"Instrucciones del músico: {config.custom_instructions or 'Sé amable, claro y conciso.'}\n"
         f"Estilo: {tone_prompt(config)}\n"
+        f"{musician_line}"
         f"Estado actual de la reserva: {json.dumps(state, ensure_ascii=False, default=str)}"
     )
 
@@ -914,6 +971,24 @@ def _configured_amounts(config: Any) -> list[float]:
     return amounts
 
 
+def _amounts_already_said(conversation: Any) -> list[float]:
+    """Precios que el cliente ya recibió en este chat: repetirlos no es inventar un monto."""
+    amounts: list[float] = []
+    for message in (conversation.messages or [])[-HISTORY_MESSAGES:]:
+        if isinstance(message, dict) and message.get("sender") in ("assistant", "musician"):
+            text_value = str(message.get("text") or "")
+            amounts += assistant_guard.amounts_in(text_value) + assistant_guard.bare_amounts_in(text_value)
+    return amounts
+
+
+def _link_reply(turn: AgentTurn) -> str:
+    total = float((turn.quote_result or {}).get("final_price") or 0)
+    return (
+        f"¡Listo! El total es *S/ {total:,.2f}*. Con este enlace revisas los datos, firmas y pagas para separar tu fecha. "
+        "Vence en 24 horas."
+    )
+
+
 def _lima_today():
     from app.services.musician_assistant import get_lima_now
 
@@ -977,10 +1052,17 @@ def run_agent_turn(
         reply = _final_text(response)
         break
     if not reply and not turn.handed_off:
-        return None
+        conversation.extracted_data = turn.state  # lo que el cliente ya dijo no se pierde aunque el modelo falle
+        if not turn.booking_link_url:
+            return None
+        reply = _link_reply(turn)
     forced_reason = turn.escalation or (
         _out_of_coverage_reason() if (turn.quote_result or {}).get("out_of_coverage") else None
     )
+    if turn.calendar_unverified and not forced_reason:
+        from app.services.musician_assistant import CALENDAR_UNVERIFIED
+
+        forced_reason = CALENDAR_UNVERIFIED
     if not turn.handed_off and forced_reason and not _handoff_already_seen(turn, forced_reason):
         # Igual que el motor por reglas: fuera de cobertura o un evento que el músico quiere atender él se deriva
         # siempre, aunque el modelo no lo haya pedido.
@@ -1004,7 +1086,7 @@ def run_agent_turn(
     problems = assistant_guard.check_reply(
         reply,
         tool_results=turn.tool_results,
-        configured_amounts=_configured_amounts(config),
+        configured_amounts=[*_configured_amounts(config), *_amounts_already_said(conversation)],
         allowed_urls=allowed_urls,
         today=_lima_today(),
     )
@@ -1015,6 +1097,10 @@ def run_agent_turn(
             reply, problems = HANDOFF_REPLY, []
         elif not re.search(r"m[uú]sico", reply, flags=re.IGNORECASE):
             reply = f"{reply}\n\n{HANDOFF_REPLY}"
+    elif problems and turn.booking_link_url:
+        # El enlace ya existe y su precio salió del sistema: se envía con un texto fijo en vez de perderlo.
+        logger.warning("Se envía el enlace con texto fijo: %s", "; ".join(problems))
+        reply, problems = _link_reply(turn), []
     if turn.booking_link_url and turn.booking_link_url not in reply:
         reply = f"{reply}\n\n👉 {turn.booking_link_url}"
     if problems:

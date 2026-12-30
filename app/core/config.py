@@ -45,6 +45,8 @@ class Settings(BaseSettings):
     # Inteligencia Artificial (Gemini API - Interactions API) y WhatsApp Cloud API (Meta Oficial)
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.8-flash"
+    # Solo si la API principal rechaza la llamada.
+    GEMINI_FALLBACK_MODEL: str = "gemini-3.5-flash-lite"
     GEMINI_TRANSCRIBE_MODEL: str = "gemini-3.5-transcribe"
     # Google Maps Platform (Geocoding API / Maps JS API)
     GOOGLE_MAPS_API_KEY: str = ""

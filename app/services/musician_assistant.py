@@ -67,6 +67,7 @@ from app.services.assistant_usage import (
     AssistantQuotaExceeded,
     consume_ai_call,
     consume_contact_message_slot,
+    first_time_today,
 )
 from app.services.availability_match import assert_musician_available, format_time
 from app.services.booking_notifications import notify_user
@@ -74,6 +75,15 @@ from app.services.calendar_service import get_busy_blocks
 from app.services.musician_profiles import list_user_profiles, resolve_active_profile
 from app.services.person_calendar import CONFIRMED_STATUSES, CalendarRange, list_calendar_events, subtract_synced_events
 from app.services.uniqueness import normalize_phone
+from app.services.whatsapp_contacts import (
+    address_keys,
+    blocked_keys,
+    contact_key,
+    conversation_address,
+    conversation_fields,
+    conversation_keys,
+    is_user_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -729,6 +739,10 @@ def cheaper_option(
     return max(options, key=lambda q: q["final_price"]) if options else None
 
 
+# Motivo con el que se deriva un chat cuando no se pudo leer el Google Calendar del músico.
+CALENDAR_UNVERIFIED = "No se pudo revisar tu Google Calendar. Vuelve a conectarlo desde tu Agenda"
+
+
 def check_profile_availability_summary(
     db: Session,
     profile: MusicianProfile,
@@ -736,7 +750,11 @@ def check_profile_availability_summary(
     start_time: time,
     end_time: time | None = None,
 ) -> tuple[bool, str]:
-    """Verifica disponibilidad en Chivapp (todos los perfiles + convocatorias) y Google Calendar."""
+    """Verifica disponibilidad en Chivapp (todos los perfiles + convocatorias) y Google Calendar.
+
+    Si el músico conectó Google Calendar y no se pudo leer, devuelve `(False, CALENDAR_UNVERIFIED)`: no se confirma
+    una fecha que podría estar ocupada.
+    """
     try:
         assert_musician_available(
             db,
@@ -764,6 +782,8 @@ def check_profile_availability_summary(
                 datetime.combine(event_date, time.min),
                 datetime.combine(req_end.date() + timedelta(days=1), time.min),
             )
+            if getattr(res, "needs_reconnect", False) or getattr(res, "failed", False):
+                return False, CALENDAR_UNVERIFIED
             busy = res.busy
             if busy:
                 busy = subtract_synced_events(busy, list_calendar_events(db, user, rng))
@@ -773,7 +793,8 @@ def check_profile_availability_summary(
                 if req_start < b_end and b_start < req_end:
                     return False, "El músico tiene ese horario ocupado en su calendario."
         except Exception:
-            pass
+            logger.exception("No se pudo comprobar el Google Calendar del músico.")
+            return False, CALENDAR_UNVERIFIED
 
     return True, "Disponible"
 
@@ -1272,7 +1293,7 @@ def _call_gemini_interaction(
 ) -> dict[str, Any] | None:
     """Llama a Gemini Interactions API (`POST /v1beta/interactions` con `gemini-3.8-flash`) y, si la clave
     estándar de Google AI Studio no tiene habilitado `/v1beta/interactions`, hace fallback automático a
-    `POST /v1beta/models/gemini-2.5-flash:generateContent`.
+    `POST /v1beta/models/{GEMINI_FALLBACK_MODEL}:generateContent`.
 
     Chivapp paga cada llamada, así que antes se descuenta del cupo del músico y del tope global
     (`assistant_usage`). Sin `usage_db` y `usage_user_id` no se llama al modelo (falla cerrado).
@@ -1336,7 +1357,7 @@ def _call_gemini_interaction(
                 response_schema=response_schema,
             )
             fb_resp = client.post(
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_FALLBACK_MODEL}:generateContent",
                 headers={
                     "x-goog-api-key": api_key,
                     "Content-Type": "application/json",
@@ -1367,8 +1388,9 @@ def extract_booking_fields_from_text_or_audio(
     audio_mime_type: str = "audio/webm",
     usage_db: Session | None = None,
     usage_user_id: Any = None,
+    usage_channel: str = "whatsapp",
 ) -> dict[str, Any]:
-    """Extrae los campos de una reserva/contrata desde un audio o texto dictado por el músico.
+    """Extrae los campos de una reserva/contrata desde un audio o texto (del cliente o dictado por el músico).
 
     Con audio, si el músico agotó su cupo lanza `AssistantQuotaExceeded` (sin el modelo no se puede transcribir).
     Con solo texto, sin cupo se usa el extractor por reglas.
@@ -1429,13 +1451,14 @@ def extract_booking_fields_from_text_or_audio(
         gemini_res = _call_gemini_interaction(
             system_instruction=(
                 f"Hoy en Perú (America/Lima) es {today_iso}. Eres un extractor de datos de reservas musicales para Chivapp. "
-                "Extrae del texto o audio del músico los campos del evento en formato JSON válido según el esquema."
+                "Extrae del texto o audio los campos del evento en formato JSON válido según el esquema."
             ),
             user_content=[{"type": "user_input", "content": content_items}],
             response_schema=schema,
             usage_db=usage_db,
             usage_user_id=usage_user_id,
             has_audio=bool(clean_b64),
+            usage_channel=usage_channel,
         )
     except AssistantQuotaExceeded:
         if clean_b64:
@@ -1492,20 +1515,19 @@ def should_ignore_incoming_message(
     message_text: str,
     is_new_conversation: bool,
 ) -> tuple[bool, str | None]:
-    """El asistente responde a todos, salvo a los números que el músico bloqueó en Chivapp.
+    """El asistente responde a todos, salvo a las personas que el músico bloqueó en Chivapp.
 
     Los integrantes de la agrupación solo se saltan si el músico encendió ese ajuste (apagado por defecto).
     """
-    norm_incoming = normalize_phone(client_phone) if client_phone else None
+    # Todo lo que se sabe de quien escribe: basta con que un dato suyo esté bloqueado.
+    incoming = address_keys(db, user.id, client_phone)
 
-    # 1. Lista manual de teléfonos ignorados
-    if norm_incoming:
-        ignored_set = {normalize_phone(p) for p in (channel.ignored_phones or []) if p}
-        if norm_incoming in ignored_set:
-            return True, BLOCKED_REASON
+    # 1. Personas que el músico bloqueó
+    if incoming & blocked_keys(channel):
+        return True, BLOCKED_REASON
 
     # 2. Integrantes registrados en cualquiera de sus agrupaciones
-    if channel.ignore_ensemble_members and norm_incoming:
+    if channel.ignore_ensemble_members and incoming:
         members = (
             db.query(EnsembleMember)
             .filter(
@@ -1515,7 +1537,7 @@ def should_ignore_incoming_message(
             .all()
         )
         for m in members:
-            if m.phone and normalize_phone(m.phone) == norm_incoming:
+            if m.phone and normalize_phone(m.phone) in incoming:
                 return True, f"Es integrante de tu agrupación ({m.fullname})"
 
     return False, None
@@ -1527,15 +1549,19 @@ def resolve_profile_for_conversation(
     *,
     requested_profile_id=None,
     message_text: str | None = None,
+    published_only: bool = False,
 ) -> MusicianProfile:
-    """Resuelve qué perfil del músico atiende la conversación (soporta múltiples perfiles por persona)."""
+    """Resuelve qué perfil del músico atiende la conversación (soporta múltiples perfiles por persona).
+
+    `published_only`: un cliente real no se queda con un perfil sin publicar si el músico tiene otro publicado.
+    """
     profiles = list_user_profiles(db, user)
     if not profiles:
         raise HTTPException(status_code=400, detail="No tienes perfiles de músico creados.")
 
     if requested_profile_id:
         for p in profiles:
-            if str(p.id) == str(requested_profile_id):
+            if str(p.id) == str(requested_profile_id) and (not published_only or p.status == ProfileStatus.published):
                 return p
 
     published = [p for p in profiles if p.status == ProfileStatus.published]
@@ -2056,11 +2082,13 @@ def pause_for_musician_takeover(conversation: AssistantConversation, now: dateti
     Cada nuevo mensaje del músico reinicia el plazo. Solo él puede reactivarlo antes, desde Chivapp. Un chat derivado
     no cambia: ahí el asistente ya calla y no vuelve solo.
     """
+    now = now or datetime.utcnow()
+    conversation.musician_paused_at = now
     if conversation.status == "needs_musician":
         return
     conversation.status = "paused_by_musician"
     conversation.escalation_reason = None
-    conversation.paused_until = (now or datetime.utcnow()) + MUSICIAN_TAKEOVER_PAUSE
+    conversation.paused_until = now + MUSICIAN_TAKEOVER_PAUSE
 
 
 def reactivate_conversation(conversation: AssistantConversation) -> None:
@@ -2070,6 +2098,7 @@ def reactivate_conversation(conversation: AssistantConversation) -> None:
         # Ya lo vio: no se vuelve a derivar por lo mismo mientras el cliente no cambie los datos del evento.
         state["escalation_seen"] = conversation.escalation_reason
     conversation.extracted_data = state
+    conversation.musician_paused_at = None
     conversation.status = "bot_active"
     conversation.paused_until = None
     conversation.escalation_reason = None
@@ -2077,7 +2106,7 @@ def reactivate_conversation(conversation: AssistantConversation) -> None:
 
 def release_unblocked_conversations(db: Session, user_id: Any, channel: MusicianWhatsAppChannel) -> int:
     """Vuelve a atender los chats que solo callaban por un bloqueo que el músico ya quitó."""
-    blocked = {normalize_phone(p) or p for p in (channel.ignored_phones or []) if p}
+    blocked = blocked_keys(channel)
     rows = (
         db.query(AssistantConversation)
         .filter(
@@ -2092,8 +2121,7 @@ def release_unblocked_conversations(db: Session, user_id: Any, channel: Musician
     )
     released = 0
     for row in rows:
-        phone = normalize_phone(row.client_phone) or row.client_phone
-        if phone in blocked:
+        if conversation_keys(row) & blocked:
             continue
         if channel.ignore_ensemble_members and (row.escalation_reason or "").startswith("Es integrante"):
             continue
@@ -2141,6 +2169,13 @@ def append_message(
         },
     ]
     conversation.last_message_at = now
+    conversation.deleted_at = None
+    if sender == "client":
+        # Si el cliente vuelve a escribir, el chat archivado regresa a la bandeja.
+        conversation.last_client_message_at = now
+        conversation.archived_at = None
+    elif sender == "musician":
+        conversation.last_read_at = now
 
 
 def mark_last_message_failed(conversation: AssistantConversation) -> None:
@@ -2180,12 +2215,14 @@ def mark_undelivered(db: Session, *, user_id: Any, client_phone: str, wa_id: str
 
 
 def find_whatsapp_conversation(db: Session, user_id: Any, client_phone: str) -> AssistantConversation | None:
+    """`client_phone` es la dirección del chat: el número o el identificador de Meta de quien no lo muestra."""
+    column = AssistantConversation.client_wa_user_id if is_user_id(client_phone) else AssistantConversation.client_phone
     return (
         db.query(AssistantConversation)
         .filter(
             AssistantConversation.user_id == user_id,
             AssistantConversation.channel == "whatsapp",
-            AssistantConversation.client_phone == (normalize_phone(client_phone) or client_phone),
+            column == (contact_key(client_phone) or client_phone),
         )
         .order_by(AssistantConversation.updated_at.desc())
         .first()
@@ -2213,7 +2250,7 @@ def record_incoming_message(
             user_id=user.id,
             profile_id=profile.id if profile else None,
             channel="whatsapp",
-            client_phone=normalize_phone(client_phone) or client_phone,
+            **conversation_fields(db, user.id, client_phone),
             client_name=client_name or "Cliente",
             status="bot_active",
             extracted_data={},
@@ -2271,36 +2308,32 @@ def resume_if_pause_expired(conversation: AssistantConversation | None, now: dat
     return True
 
 
-def _whatsapp_audio_will_be_ignored(db: Session, user: User, client_phone: str | None) -> bool:
-    """True si el turno no recibirá respuesta, así que no vale la pena transcribir su audio."""
-    wa_channel = get_or_create_whatsapp_channel(db, user)
-    if not wa_channel.is_active:
-        return True
-    norm_phone = (normalize_phone(client_phone) or client_phone) if client_phone else None
-    if norm_phone:
-        conversation = (
-            db.query(AssistantConversation)
-            .filter(
-                AssistantConversation.user_id == user.id,
-                AssistantConversation.channel == "whatsapp",
-                AssistantConversation.client_phone == norm_phone,
-            )
-            .order_by(AssistantConversation.updated_at.desc())
-            .first()
-        )
-        resume_if_pause_expired(conversation)
-        if conversation and conversation.status in SILENT_STATUSES:
-            return True
-    # Reglas por teléfono (lista de exclusión e integrantes): no dependen del texto del mensaje.
-    ignore, _reason = should_ignore_incoming_message(
-        db,
-        user=user,
-        channel=wa_channel,
-        client_phone=client_phone,
-        message_text="",
-        is_new_conversation=False,
+def is_ignored_contact(db: Session, user: User, channel: MusicianWhatsAppChannel, client_phone: str | None) -> bool:
+    """Número bloqueado (o integrante que el músico eligió saltar): de estos chats no se guarda ni se descarga nada."""
+    ignored, _reason = should_ignore_incoming_message(
+        db, user=user, channel=channel, client_phone=client_phone, message_text="", is_new_conversation=False
     )
-    return ignore
+    return ignored
+
+
+def whatsapp_will_stay_silent(db: Session, user: User, client_phone: str | None) -> bool:
+    """True si el asistente no responderá a este chat: entonces no se descarga ni se transcribe su audio."""
+    wa_channel = get_or_create_whatsapp_channel(db, user)
+    if not wa_channel.is_active or wa_channel.admin_paused:
+        return True
+    existing = find_whatsapp_conversation(db, user.id, client_phone) if client_phone else None
+    try:
+        profile = resolve_profile_for_conversation(
+            db, user, requested_profile_id=existing.profile_id if existing else None, published_only=True
+        )
+    except HTTPException:
+        return True
+    if profile.status != ProfileStatus.published or not get_or_create_assistant_config(db, profile).enabled:
+        return True
+    resume_if_pause_expired(existing)
+    if existing and existing.status in SILENT_STATUSES:
+        return True
+    return is_ignored_contact(db, user, wa_channel, client_phone)
 
 
 def _purge_stale_reservation_state(db: Session, conversation: AssistantConversation) -> None:
@@ -2357,6 +2390,32 @@ AUDIO_NOT_UNDERSTOOD_REPLY = (
 )
 
 
+def _warn_unpublished_profile(db: Session, user: User, conversation: AssistantConversation) -> None:
+    """Un aviso al día: hay clientes escribiendo y el asistente no puede atenderlos."""
+    if not first_time_today(db, f"unpublished:{user.id}"):
+        return
+    notify_user(
+        db,
+        user=user,
+        type="assistant_whatsapp_error",
+        title="Publica tu perfil para que tu asistente atienda",
+        message="Un cliente te escribió por WhatsApp, pero tu perfil no está publicado. Respóndele tú por ahora.",
+        meta={"conversation_id": str(conversation.id), "link": assistant_chat_link(conversation)},
+    )
+
+
+def _silenced_meanwhile(db: Session, conversation: AssistantConversation, before: datetime | None) -> bool:
+    """El músico pausó, bloqueó o escribió desde que empezó el turno. Bloquea el chat hasta el commit."""
+    db.flush()
+    paused_at = (
+        db.query(AssistantConversation.musician_paused_at)
+        .filter(AssistantConversation.id == conversation.id)
+        .with_for_update()
+        .scalar()
+    )
+    return paused_at is not None and paused_at != before
+
+
 def _musician_wrote_meanwhile(conversation: AssistantConversation, client_message_id: str) -> bool:
     """El músico contestó desde su celular mientras el asistente preparaba la respuesta."""
     seen = False
@@ -2388,10 +2447,17 @@ def process_assistant_turn(
     """
     # 0. En WhatsApp, un audio de un chat que el asistente va a ignorar (canal apagado, chat pausado o ignorado,
     #    integrante o teléfono excluido) no se transcribe: cada transcripción la paga Chivapp.
-    if audio_base64 and channel_type == "whatsapp" and _whatsapp_audio_will_be_ignored(db, user, client_phone):
-        audio_base64 = None
-        if not (message_text or "").strip():
-            message_text = AUDIO_NOT_PROCESSED
+    has_message_slot: bool | None = None  # cupo por hora de este contacto; None = todavía no se descontó
+    if audio_base64 and channel_type == "whatsapp":
+        skip_audio = whatsapp_will_stay_silent(db, user, client_phone)
+        if not skip_audio and client_phone:
+            # El límite anti-spam se revisa antes de pagar la transcripción, no después.
+            has_message_slot = consume_contact_message_slot(db, user.id, contact_key(client_phone))
+            skip_audio = not has_message_slot
+        if skip_audio:
+            audio_base64 = None
+            if not (message_text or "").strip():
+                message_text = AUDIO_NOT_PROCESSED
 
     # 1. Si viene audio, transcribir/extraer primero
     media_type = "audio" if audio_base64 else "text"
@@ -2403,6 +2469,7 @@ def process_assistant_turn(
             audio_mime_type=audio_mime_type,
             usage_db=db,
             usage_user_id=user.id,
+            usage_channel=channel_type,
         )
         if not message_text or not message_text.strip():
             message_text = audio_extracted.get("transcript")
@@ -2426,17 +2493,7 @@ def process_assistant_turn(
             .first()
         )
     elif channel_type == "whatsapp" and client_phone:
-        norm_p = normalize_phone(client_phone) or client_phone
-        conversation = (
-            db.query(AssistantConversation)
-            .filter(
-                AssistantConversation.user_id == user.id,
-                AssistantConversation.channel == "whatsapp",
-                AssistantConversation.client_phone == norm_p,
-            )
-            .order_by(AssistantConversation.updated_at.desc())
-            .first()
-        )
+        conversation = find_whatsapp_conversation(db, user.id, client_phone)
 
     is_new_conv = conversation is None
     profile = resolve_profile_for_conversation(
@@ -2444,6 +2501,7 @@ def process_assistant_turn(
         user,
         requested_profile_id=requested_profile_id or (conversation.profile_id if conversation else None),
         message_text=clean_text,
+        published_only=channel_type == "whatsapp",
     )
     config = get_or_create_assistant_config(db, profile)
 
@@ -2452,7 +2510,11 @@ def process_assistant_turn(
             user_id=user.id,
             profile_id=profile.id,
             channel=channel_type,
-            client_phone=normalize_phone(client_phone) if client_phone else client_phone,
+            **(
+                conversation_fields(db, user.id, client_phone)
+                if channel_type == "whatsapp" and client_phone
+                else {"client_phone": normalize_phone(client_phone)}
+            ),
             client_name=client_name or "Cliente",
             status="bot_active",
             extracted_data={},
@@ -2469,9 +2531,27 @@ def process_assistant_turn(
     client_message_id = conversation.messages[-1]["id"]
     # Se guarda ya: el músico lo ve de inmediato y, mientras se prepara la respuesta, el chat no queda bloqueado.
     db.commit()
+    db.refresh(conversation)
+    paused_before = conversation.musician_paused_at
 
     def finish(reply_text: str, link: BookingLink | None, **extra: Any) -> bool:
-        """Guarda la respuesta. False si el músico contestó antes: entonces no se envía nada."""
+        """Guarda la respuesta. False si el músico intervino mientras se preparaba: entonces no se envía nada."""
+        if channel_type == "whatsapp":
+            live_channel = get_or_create_whatsapp_channel(db, user)
+            db.refresh(live_channel)
+            db.refresh(config, ["enabled"])
+            if _silenced_meanwhile(db, conversation, paused_before):
+                if is_ignored_contact(db, user, live_channel, conversation_address(conversation)):
+                    conversation.status = "ignored_personal"
+                    conversation.escalation_reason = BLOCKED_REASON
+                elif conversation.status != "needs_musician":
+                    # `paused_until` ya lo dejó la pausa del músico: con hora si escribió, sin ella si pausó a mano.
+                    conversation.status = "paused_by_musician"
+                db.commit()
+                return False
+            if not live_channel.is_active or not config.enabled:
+                db.commit()
+                return False
         if channel_type == "whatsapp" and _musician_wrote_meanwhile(conversation, client_message_id):
             if get_or_create_whatsapp_channel(db, user).auto_pause_on_human_reply:
                 if conversation.status != "needs_musician":
@@ -2500,7 +2580,7 @@ def process_assistant_turn(
             db,
             user=user,
             channel=wa_channel,
-            client_phone=conversation.client_phone,
+            client_phone=conversation_address(conversation),
             message_text=clean_text,
             is_new_conversation=is_new_conv,
         )
@@ -2529,8 +2609,21 @@ def process_assistant_turn(
                 "quote": None,
                 "booking_link": None,
             }
-        norm_phone = normalize_phone(conversation.client_phone) if conversation.client_phone else None
-        if norm_phone and not consume_contact_message_slot(db, user.id, norm_phone):
+        if profile.status != ProfileStatus.published:
+            # Su página y sus enlaces de pago no abren: el asistente no ofrece fechas ni precios por un perfil oculto.
+            _warn_unpublished_profile(db, user, conversation)
+            db.commit()
+            return {
+                "conversation": conversation,
+                "profile": profile,
+                "reply": None,
+                "quote": None,
+                "booking_link": None,
+            }
+        contact = contact_key(conversation_address(conversation))
+        if has_message_slot is None:
+            has_message_slot = not contact or consume_contact_message_slot(db, user.id, contact)
+        if not has_message_slot:
             conversation.status = "paused_by_musician"
             conversation.paused_until = None  # no vence sola: el músico la revisa y reactiva
             conversation.escalation_reason = "Pausado por actividad inusual (límite anti-spam)"
@@ -2684,6 +2777,7 @@ def process_assistant_turn(
         except ValueError:
             et_time_obj = None
 
+    calendar_unverified = False
     if ev_date_obj and st_time_obj:
         if et_time_obj is None:
             et_time_obj = end_time_for(
@@ -2698,7 +2792,9 @@ def process_assistant_turn(
             st_time_obj,
             et_time_obj,
         )
-        if not availability_ok:
+        if availability_reason == CALENDAR_UNVERIFIED:
+            calendar_unverified, availability_ok, availability_reason = True, None, None
+        elif not availability_ok:
             own_booking = client_own_booking(
                 db,
                 profile=profile,
@@ -2815,6 +2911,8 @@ def process_assistant_turn(
         guests_count=current_data.get("guests_count"),
         event_date=ev_date_obj,
     )
+    if calendar_unverified and not quote.get("out_of_coverage"):
+        rules_reason = rules_reason or CALENDAR_UNVERIFIED
     handoff_reason = OUT_OF_COVERAGE_REASON if quote.get("out_of_coverage") else rules_reason
     if own_booking is not None:
         handoff_reason = rules_reason = None  # ya reservó y pagó ese show: no hay nada que derivar

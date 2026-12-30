@@ -99,6 +99,7 @@ class MusicianWhatsAppChannel(Base):
     ignore_ensemble_members = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     # Sin uso: el filtro por palabras de chats personales se retiró. La columna queda por compatibilidad.
     ignore_personal_chats = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    # Cada entrada es un teléfono, un «@usuario» o un identificador de Meta (ver `whatsapp_contacts.contact_key`).
     ignored_phones = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
     ignored_contact_labels = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
 
@@ -131,10 +132,31 @@ class WhatsAppPendingMessage(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id = Column(UUID(as_uuid=True), ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
-    client_phone = Column(String(40), nullable=False)
+    # Dirección del chat: el número o, si el cliente no lo muestra, su identificador de Meta.
+    client_phone = Column(String(160), nullable=False)
     client_name = Column(String(120), nullable=False)
     body = Column(Text, nullable=False)
     created_at = Column(UTCDateTime, nullable=False, server_default=text("clock_timestamp()"))
+
+
+class WhatsAppContact(Base):
+    """Datos de WhatsApp que son de la misma persona. Hacen falta para reconocerla (y respetar su bloqueo) cuando
+    escribe sin mostrar su número. No es la agenda del músico: solo quienes le escribieron o a quienes él escribió."""
+
+    __tablename__ = "whatsapp_contact"
+    __table_args__ = (
+        Index("uq_whatsapp_contact_user_id", "user_id", "wa_user_id", unique=True),
+        Index("uq_whatsapp_contact_phone", "user_id", "phone", unique=True),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
+    # Identificador que Meta le da a la persona frente a este negocio, p. ej. "PE.13491208655302741918".
+    wa_user_id = Column(String(160), nullable=False)
+    phone = Column(String(40), nullable=True)
+    username = Column(String(64), nullable=True)  # sin la @
+    created_at = Column(UTCDateTime, default=datetime.utcnow)
+    updated_at = Column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class AssistantUsageCounter(Base):
@@ -174,6 +196,11 @@ class AssistantPlatformSettings(Base):
 
 class AssistantConversation(Base):
     __tablename__ = "assistant_conversation"
+    __table_args__ = (
+        Index("ix_assistant_conversation_inbox", "user_id", "last_message_at"),
+        Index("ix_assistant_conversation_updated", "user_id", "updated_at"),
+        Index("ix_assistant_conversation_wa_user", "user_id", "client_wa_user_id"),
+    )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id = Column(
@@ -191,6 +218,9 @@ class AssistantConversation(Base):
     # "whatsapp" | "simulator"
     channel = Column(String(24), nullable=False, default="whatsapp", server_default=text("'whatsapp'"))
     client_phone = Column(String(40), nullable=True, index=True)
+    # Cliente con nombre de usuario de WhatsApp: puede no mostrar su número (ver `whatsapp_contacts`).
+    client_wa_user_id = Column(String(160), nullable=True)
+    client_username = Column(String(64), nullable=True)
     client_name = Column(String(120), nullable=True)
 
     # "bot_active" | "paused_by_musician" | "needs_musician" | "link_sent" | "ignored_personal" (número bloqueado o
@@ -199,6 +229,9 @@ class AssistantConversation(Base):
     escalation_reason = Column(String(255), nullable=True)
     # Pausa por intervención del músico: el asistente vuelve solo al pasar esta hora (UTC). Null = sin vencimiento.
     paused_until = Column(UTCDateTime, nullable=True)
+    # Última vez que el músico hizo callar a la IA (escribió, pausó o bloqueó). Un turno en curso la revisa antes de
+    # enviar: `status` no basta porque el propio turno lo cambia al crear el enlace.
+    musician_paused_at = Column(UTCDateTime, nullable=True)
 
     extracted_data = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
     messages = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
@@ -210,6 +243,12 @@ class AssistantConversation(Base):
     )
     last_interaction_id = Column(String(128), nullable=True)
     last_message_at = Column(UTCDateTime, default=datetime.utcnow)
+    # Bandeja del músico: un chat está sin leer si el cliente escribió después de la última vez que lo abrió.
+    last_client_message_at = Column(UTCDateTime, nullable=True)
+    last_read_at = Column(UTCDateTime, nullable=True)
+    archived_at = Column(UTCDateTime, nullable=True)
+    # Chat eliminado donde la IA debía seguir callada: solo conserva el número y su estado, sin mensajes ni datos.
+    deleted_at = Column(UTCDateTime, nullable=True)
     created_at = Column(UTCDateTime, default=datetime.utcnow)
     updated_at = Column(UTCDateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

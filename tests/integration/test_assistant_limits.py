@@ -336,9 +336,9 @@ def test_text_turn_keeps_answering_by_rules_when_quota_is_spent(client, db_sessi
     assert gemini_calls == []
 
 
-def test_audio_turn_is_refused_with_429_when_audio_quota_is_spent(client, db_session, gemini_calls):
+def test_simulator_audio_is_refused_with_429_when_test_quota_is_spent(client, db_session, gemini_calls):
     user, _profile = _musician(db_session)
-    _set_limits(db_session, audio=0)
+    _set_limits(db_session, sim=0)
     _login(client, user)
 
     res = client.post("/api/v1/assistant/simulate", json={"audio_base64": "QUJD", "audio_mime_type": "audio/webm"})

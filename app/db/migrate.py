@@ -917,6 +917,41 @@ ASSISTANT_REPLY_ALL_STATEMENTS = [
 ]
 MIGRATION_STATEMENTS += ASSISTANT_REPLY_ALL_STATEMENTS
 
+# Bandeja de conversaciones: leídos, archivados y eliminados. Mismo SQL que `alembic/versions/20261230_b7c8d9e0f1a2_*`.
+ASSISTANT_INBOX_STATEMENTS = [
+    # Lo que ya existía no debe aparecer de golpe como «sin leer»: `last_client_message_at` empieza vacío.
+    "ALTER TABLE assistant_conversation ADD COLUMN IF NOT EXISTS last_client_message_at TIMESTAMPTZ",
+    "ALTER TABLE assistant_conversation ADD COLUMN IF NOT EXISTS last_read_at TIMESTAMPTZ",
+    "ALTER TABLE assistant_conversation ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ",
+    "ALTER TABLE assistant_conversation ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+    "CREATE INDEX IF NOT EXISTS ix_assistant_conversation_inbox ON assistant_conversation (user_id, last_message_at)",
+    "CREATE INDEX IF NOT EXISTS ix_assistant_conversation_updated ON assistant_conversation (user_id, updated_at)",
+]
+MIGRATION_STATEMENTS += ASSISTANT_INBOX_STATEMENTS
+
+# Clientes con nombre de usuario de WhatsApp, que pueden no mostrar su número (misma versión de Alembic: c8d9e0f1a2b3).
+WHATSAPP_CONTACT_STATEMENTS = [
+    "ALTER TABLE assistant_conversation ADD COLUMN IF NOT EXISTS client_wa_user_id VARCHAR(160)",
+    "ALTER TABLE assistant_conversation ADD COLUMN IF NOT EXISTS client_username VARCHAR(64)",
+    "ALTER TABLE assistant_conversation ADD COLUMN IF NOT EXISTS musician_paused_at TIMESTAMPTZ",
+    "CREATE INDEX IF NOT EXISTS ix_assistant_conversation_wa_user ON assistant_conversation (user_id, client_wa_user_id)",
+    "ALTER TABLE whatsapp_pending_message ALTER COLUMN client_phone TYPE VARCHAR(160)",
+    """
+    CREATE TABLE IF NOT EXISTS whatsapp_contact (
+        id UUID PRIMARY KEY,
+        user_id UUID NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+        wa_user_id VARCHAR(160) NOT NULL,
+        phone VARCHAR(40),
+        username VARCHAR(64),
+        created_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_whatsapp_contact_user_id ON whatsapp_contact (user_id, wa_user_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_whatsapp_contact_phone ON whatsapp_contact (user_id, phone)",
+]
+MIGRATION_STATEMENTS += WHATSAPP_CONTACT_STATEMENTS
+
 PERFORMANCE_INDEX_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS ix_notification_user_created ON notification (user_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS ix_notification_user_unread ON notification (user_id) WHERE is_read = false",

@@ -22,6 +22,7 @@ from typing import Any
 import httpx
 
 from app.core.config import settings
+from app.services.whatsapp_contacts import is_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,11 @@ def _graph_messages_url(phone_number_id: str) -> str:
     return f"https://graph.facebook.com/{version}/{phone_number_id}/messages"
 
 
+def _recipient(address: str) -> dict[str, str]:
+    """A un cliente que no muestra su número se le escribe con su identificador de Meta, en otro campo."""
+    return {"recipient": address} if is_user_id(address) else {"to": address}
+
+
 def _post_whatsapp_payload(
     *,
     phone_number_id: str,
@@ -116,10 +122,21 @@ def _post_whatsapp_payload(
             _LAST_SEND_ERROR.set(None)
             _LAST_SENT_ID.set(_parse_sent_id(resp))
             return True
+    except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.RemoteProtocolError, httpx.ReadError) as exc:
+        # Meta pudo recibirlo: no se sabe si llegó, así que no se reenvía de otra forma.
+        logger.warning("WhatsApp Cloud API no confirmó el envío: %s", exc)
+        _LAST_SEND_ERROR.set(WhatsAppSendError(code="unconfirmed", message="WhatsApp no confirmó si el mensaje llegó."))
+        return False
     except Exception as exc:
         logger.warning("Fallo enviando mensaje a WhatsApp Cloud API: %s", exc)
         _LAST_SEND_ERROR.set(WhatsAppSendError(code="network", message="No se pudo contactar a WhatsApp."))
         return False
+
+
+def _maybe_delivered() -> bool:
+    """El último envío quedó sin confirmar: repetirlo como texto podría duplicarle el mensaje al cliente."""
+    error = _LAST_SEND_ERROR.get()
+    return error is not None and error.code == "unconfirmed"
 
 
 def send_typing_indicator(
@@ -160,7 +177,7 @@ def send_text_message(
         payload={
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            **_recipient(to_phone),
             "type": "text",
             "text": {"preview_url": True, "body": text[:4096]},
         },
@@ -200,11 +217,13 @@ def send_cta_url_message(
         payload={
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            **_recipient(to_phone),
             "type": "interactive",
             "interactive": interactive,
         },
     )
+    if not ok and _maybe_delivered():
+        return False
     if not ok:
         fallback_text = body_text if url in body_text else f"{body_text}\n\n👉 {url}"
         return send_text_message(
@@ -260,11 +279,13 @@ def send_reply_buttons_message(
         payload={
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            **_recipient(to_phone),
             "type": "interactive",
             "interactive": interactive,
         },
     )
+    if not ok and _maybe_delivered():
+        return False
     if not ok:
         return send_text_message(
             phone_number_id=phone_number_id,
@@ -333,11 +354,13 @@ def send_list_message(
         payload={
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            **_recipient(to_phone),
             "type": "interactive",
             "interactive": interactive,
         },
     )
+    if not ok and _maybe_delivered():
+        return False
     if not ok:
         return send_text_message(
             phone_number_id=phone_number_id,
@@ -364,7 +387,7 @@ def send_location_request_message(
         payload={
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            **_recipient(to_phone),
             "type": "interactive",
             "interactive": {
                 "type": "location_request_message",
@@ -373,6 +396,8 @@ def send_location_request_message(
             },
         },
     )
+    if not ok and _maybe_delivered():
+        return False
     if not ok:
         return send_text_message(
             phone_number_id=phone_number_id,
@@ -403,7 +428,7 @@ def send_image_message(
         payload={
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            **_recipient(to_phone),
             "type": "image",
             "image": image_obj,
         },

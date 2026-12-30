@@ -219,6 +219,17 @@ def _consume(db: Session, key: str, limit: int) -> bool:
     return row is not None
 
 
+def _consume_all(db: Session, counters: list[tuple[str, int]]) -> str | None:
+    """Descuenta 1 de todos los contadores o de ninguno. Devuelve el que ya estaba agotado, o None si se descontó."""
+    with Session(bind=db.get_bind()) as counter_session:
+        for key, limit in counters:
+            if limit <= 0 or counter_session.execute(_CONSUME_SQL, {"key": key, "limit": limit}).first() is None:
+                counter_session.rollback()
+                return key
+        counter_session.commit()
+    return None
+
+
 def consume_ai_call(
     db: Session,
     user_id: UUID | str,
@@ -232,18 +243,18 @@ def consume_ai_call(
         return False
     now = _now()
     month = _month(now)
-    if audio and not _consume(db, f"audio:user:{user_id}:{month}", eff.audio_limit):
-        return False
+    global_key = f"ai:global:{_day(now)}"
     if channel == "simulator":
-        if not _consume(db, f"sim:user:{user_id}:{month}", eff.sim_calls_limit):
-            return False
+        # Las pruebas (también las de voz) nunca gastan el cupo de los clientes reales.
+        counters = [(f"sim:user:{user_id}:{month}", eff.sim_calls_limit)]
     else:
-        if not _consume(db, f"ai:user:{user_id}:{month}", eff.ai_calls_limit):
-            return False
-    if not _consume(db, f"ai:global:{_day(now)}", eff.daily_ai_calls_global):
+        counters = [(f"ai:user:{user_id}:{month}", eff.ai_calls_limit)]
+        if audio:
+            counters.insert(0, (f"audio:user:{user_id}:{month}", eff.audio_limit))
+    exhausted = _consume_all(db, [*counters, (global_key, eff.daily_ai_calls_global)])
+    if exhausted == global_key:
         logger.warning("Tope global diario de llamadas al modelo del asistente alcanzado (%s).", _day(now))
-        return False
-    return True
+    return exhausted is None
 
 
 def consume_extract_call(db: Session, user_id: UUID | str) -> bool:
@@ -252,22 +263,27 @@ def consume_extract_call(db: Session, user_id: UUID | str) -> bool:
     if eff.admin_paused:
         return False
     now = _now()
-    if not _consume(db, f"extract:user:{user_id}:{_month(now)}", DEFAULT_MONTHLY_EXTRACT_CALLS):
-        return False
-    if not _consume(db, f"ai:global:{_day(now)}", eff.daily_ai_calls_global):
-        return False
-    return True
+    return (
+        _consume_all(
+            db,
+            [
+                (f"extract:user:{user_id}:{_month(now)}", DEFAULT_MONTHLY_EXTRACT_CALLS),
+                (f"ai:global:{_day(now)}", eff.daily_ai_calls_global),
+            ],
+        )
+        is None
+    )
 
 
 def consume_contact_message_slot(db: Session, user_id: UUID | str, norm_phone: str | None) -> bool:
-    """Control anti-spam por teléfono entrante y hora. False = superó el máximo permitido."""
+    """Control anti-spam por contacto (número o identificador de Meta) y hora. False = superó el máximo permitido."""
     clean_phone = (norm_phone or "").strip()
     if not clean_phone:
         return True
     limits = get_limits(db)
     if limits.max_messages_per_contact_per_hour <= 0:
         return True
-    key = f"spam:{str(user_id)[:8]}:{clean_phone[:20]}:{_hour(_now())}"
+    key = f"spam:{str(user_id)[:8]}:{clean_phone[:60]}:{_hour(_now())}"
     return _consume(db, key, limits.max_messages_per_contact_per_hour)
 
 
@@ -307,6 +323,25 @@ def consume_embeddings(db: Session, n: int = 1) -> bool:
     if row is None:
         logger.warning("Tope diario de embeddings del asistente alcanzado (%s).", _day(_now()))
     return row is not None
+
+
+def first_time_today(db: Session, key: str) -> bool:
+    """True solo la primera vez que se pide `key` en el día (para no repetir el mismo aviso con cada mensaje)."""
+    return _consume(db, f"once:{key[:90]}:{_day(_now())}", 1)
+
+
+def clean_old_counters(db: Session) -> None:
+    """Borra, como mucho una vez al día, los contadores de paso que ya no sirven. Los de consumo se conservan."""
+    if not first_time_today(db, "cleanup"):
+        return
+    with Session(bind=db.get_bind()) as counter_session:
+        counter_session.execute(
+            text(
+                "DELETE FROM assistant_usage_counter WHERE updated_at < clock_timestamp() - interval '30 days' "
+                "AND split_part(key, ':', 1) IN ('wa_msg', 'spam', 'once', 'chat_turn')"
+            )
+        )
+        counter_session.commit()
 
 
 def claim_whatsapp_message(db: Session, message_id: str) -> bool:

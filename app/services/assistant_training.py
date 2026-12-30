@@ -145,9 +145,10 @@ def match_faq(entries: list[Any], message: str) -> Any | None:
             for w in words
             if w in hay or (len(w) > 5 and any(len(h) > 5 and h.startswith(w[:5]) for h in hay))
         )
-        if score > best_score:
+        # Una sola palabra en común («matrimonio») no basta si la pregunta enseñada o el mensaje dicen más.
+        if score >= min(2, len(words), len(hay)) and score > best_score:
             best, best_score = entry, score
-    return best if best_score > 0 else None
+    return best
 
 
 # --- Dudas pendientes ---
@@ -221,6 +222,32 @@ def register_pending_question(
             meta={"link": "/musician/assistant?tab=pending"},
         )
     return pending
+
+
+def forget_conversation(db: Session, conversation: Any) -> None:
+    """Al eliminar un chat se borran sus dudas; si otros clientes preguntaron lo mismo, solo se quita lo que él escribió."""
+    from sqlalchemy import or_
+
+    conversation_id = str(conversation.id)
+    rows = (
+        db.query(AssistantPendingQuestion)
+        .filter(
+            or_(
+                AssistantPendingQuestion.conversation_id == conversation.id,
+                AssistantPendingQuestion.conversation_ids.contains([conversation_id]),
+            )
+        )
+        .all()
+    )
+    for pending in rows:
+        others = [i for i in (pending.conversation_ids or []) if str(i) != conversation_id]
+        if not others:
+            db.delete(pending)
+            continue
+        pending.conversation_ids = others
+        if pending.conversation_id == conversation.id:
+            pending.conversation_id = None
+            pending.context = None
 
 
 def list_open_pending(db: Session, profile_id: Any) -> list[AssistantPendingQuestion]:

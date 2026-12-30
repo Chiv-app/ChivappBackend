@@ -147,9 +147,9 @@ def test_bloquear_y_desbloquear_desde_el_chat(client, db_session, ready, sent_me
 
 def test_quitar_un_numero_de_la_lista_reactiva_su_chat(client, db_session, ready, sent_messages):  # noqa: F811
     user, _ = ready
-    client.patch("/api/v1/assistant/whatsapp/settings", json={"ignored_phones": ["+51 999 111 222"]})
     _receive(client)
-    assert sent_messages == [] and _conversation(db_session, user).status == "ignored_personal"
+    client.post(f"/api/v1/assistant/conversations/{_listed(client)['id']}/block-contact")
+    assert _conversation(db_session, user).status == "ignored_personal"
     client.patch("/api/v1/assistant/whatsapp/settings", json={"ignored_phones": []})
     assert _conversation(db_session, user).status == "bot_active"
 

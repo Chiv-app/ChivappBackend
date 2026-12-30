@@ -85,6 +85,8 @@ class MusicianAssistantConfigOut(MusicianAssistantConfigUpdate):
     base_price_per_event: Optional[float] = None
     location_city: Optional[str] = None
     ai_engine_active: bool = True
+    # Con el perfil sin publicar el asistente no atiende a clientes reales.
+    profile_published: bool = True
     updated_at: Optional[datetime] = None
 
 
@@ -108,6 +110,7 @@ class WhatsAppChannelSettingsUpdate(BaseModel):
     is_active: Optional[bool] = None
     auto_pause_on_human_reply: Optional[bool] = None
     ignore_ensemble_members: Optional[bool] = None
+    # Teléfonos, «@usuario» o identificadores de Meta de las personas a las que el asistente no responde.
     ignored_phones: Optional[list[str]] = None
     ignored_contact_labels: Optional[dict[str, str]] = None
 
@@ -237,6 +240,10 @@ class AssistantConversationOut(BaseModel):
     profile_name: Optional[str] = None
     channel: str
     client_phone: Optional[str] = None
+    # Nombre de usuario de WhatsApp, sin la @. Un cliente puede tenerlo y no mostrar su número.
+    client_username: Optional[str] = None
+    # Se le puede responder y bloquear desde Chivapp.
+    has_contact: bool = True
     client_name: Optional[str] = None
     status: str
     # Si el asistente está pausado porque el músico escribió: hora (UTC) en que vuelve solo.
@@ -245,6 +252,11 @@ class AssistantConversationOut(BaseModel):
     extracted_data: dict[str, Any] = Field(default_factory=dict)
     messages: list[dict[str, Any]] = Field(default_factory=list)
     last_booking_link_token: Optional[str] = None
+    # "pending" (sin pagar) | "paid" | "cancelled" | "expired"
+    last_booking_link_status: Optional[str] = None
+    # El cliente escribió después de la última vez que el músico abrió el chat.
+    is_unread: bool = False
+    is_archived: bool = False
     # El número está en la lista de bloqueados del músico: el asistente nunca le responde.
     is_blocked: bool = False
     # El último mensaje del cliente sigue sin respuesta.
@@ -254,6 +266,26 @@ class AssistantConversationOut(BaseModel):
     can_reply: bool = True
     last_message_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
+
+
+ConversationView = Literal["inbox", "unread", "needs", "archived", "blocked", "simulator"]
+
+
+class AssistantInboxUpdatesOut(BaseModel):
+    conversations: list[AssistantConversationOut]
+    counts: dict[ConversationView, int]
+    server_time: datetime
+
+
+class AssistantConversationBulkRequest(BaseModel):
+    ids: list[UUID] = Field(..., min_length=1, max_length=100)
+    action: Literal["archive", "unarchive", "read", "unread", "block", "delete"]
+
+
+class AssistantConversationBulkOut(BaseModel):
+    ids: list[UUID]
+    # Chats que el asistente estaba atendiendo y no se pudieron eliminar todavía.
+    busy: int = 0
 
 
 class AssistantConversationStatusUpdate(BaseModel):

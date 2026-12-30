@@ -516,6 +516,8 @@ def _is_revoked_token_error(exc: Exception) -> bool:
 class BusyResult:
     connected: bool = False
     needs_reconnect: bool = False
+    # Google no respondió: no se sabe si la persona está libre.
+    failed: bool = False
     busy: list[dict[str, str]] = field(default_factory=list)
 
 
@@ -555,7 +557,7 @@ def get_busy_blocks(user, start_dt, end_dt) -> BusyResult:
             logger.info("Google Calendar rechazó la consulta de horas ocupadas: %s", type(exc).__name__)
             return BusyResult(connected=True, needs_reconnect=True)
         logger.warning("No se pudo consultar las horas ocupadas de Google: %s", type(exc).__name__)
-        return BusyResult(connected=True)
+        return BusyResult(connected=True, failed=True)
 
     blocks = (response.get("calendars", {}).get("primary", {}) or {}).get("busy", []) or []
     return BusyResult(connected=True, busy=[{"start": b["start"], "end": b["end"]} for b in blocks if "start" in b and "end" in b])

@@ -50,6 +50,45 @@ def amounts_in(text: str) -> list[float]:
     return found
 
 
+# «te lo dejo en 400», «el total es 300»: montos sin moneda, que también son una promesa de precio.
+_BARE_AMOUNT = re.compile(
+    r"\b(?:dejo|dejamos|cobro|cobramos|cuesta|sale|saldr[ií]a|total|precio|tarifa|ser[ií]an?|es|son)\s+"
+    r"(?:(?:en|a|de|por|es|son|ser[ií]a)\s+){0,2}\*{0,2}(\d{3,5}|\d{1,3}(?:[.,]\d{3})+)\b(?![.,]?\d)"
+    r"(?!\s*(?:personas|invitad|asistentes|canciones|temas|metros|km|m2|años|minutos|integrantes))",
+    re.IGNORECASE,
+)
+_PERCENT_DISCOUNT = re.compile(
+    r"(\d{1,3})\s*%\s*(?:de\s+)?(?:descuento|dscto|dcto|rebaja|menos)|(?:descuento|rebaja)\s+(?:del?\s+)?(\d{1,3})\s*%",
+    re.IGNORECASE,
+)
+_CONFIRMED_BOOKING = re.compile(
+    r"\b(?:reserva|fecha|evento|show)\b[^.!?\n]{0,30}\b(?:est[aá]|ya qued[oó]|qued[oó]|ha sido)\s+(?:ya\s+)?"
+    r"(?:confirmad|reservad|asegurad|separad)[ao]\b",
+    re.IGNORECASE,
+)
+_CONDITION = re.compile(r"\b(?:pag\w*|firm\w*|cuando|una vez|hasta|si|no|aún|aun|todav[ií]a)\b", re.IGNORECASE)
+
+
+def bare_amounts_in(text: str) -> list[float]:
+    numbers = [_to_number(m.group(1)) for m in _BARE_AMOUNT.finditer(text or "")]
+    # 2026, 2027…: casi siempre es el año del evento.
+    return [n for n in numbers if n is not None and not 2020 <= n <= 2040]
+
+
+def promise_problems(reply: str, allowed_numbers: set[float], tool_text: str) -> list[str]:
+    """Descuentos en porcentaje y reservas «confirmadas» que ninguna herramienta respalda."""
+    problems = [
+        f"descuento no respaldado por el sistema: {m.group(0)}"
+        for m in _PERCENT_DISCOUNT.finditer(reply or "")
+        if float(m.group(1) or m.group(2)) not in allowed_numbers
+    ]
+    if "pagado_y_confirmado" not in tool_text and "reserva_propia" not in tool_text:
+        for sentence in re.split(r"[.!?\n]+", reply or ""):
+            if _CONFIRMED_BOOKING.search(sentence) and not _CONDITION.search(sentence):
+                problems.append(f"reserva confirmada sin pago: {sentence.strip()[:80]}")
+    return problems
+
+
 def urls_in(text: str) -> list[str]:
     return [u.rstrip(".,;:!?") for u in _URL.findall(text or "")]
 
@@ -159,7 +198,9 @@ def check_reply(
 
     problems: list[str] = []
     problems.extend(reasoning_leak_problems(reply))
-    for amount in amounts_in(reply):
+    promise_text = json.dumps(tool_results_list, ensure_ascii=False, default=str)
+    problems.extend(promise_problems(reply, allowed_numbers, promise_text))
+    for amount in [*amounts_in(reply), *bare_amounts_in(reply)]:
         if amount not in allowed_numbers:
             problems.append(f"monto no respaldado por el sistema: S/ {amount:.2f}")
     for url in urls_in(reply):
