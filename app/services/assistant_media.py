@@ -102,7 +102,8 @@ def whatsapp_image(content: bytes) -> bytes | None:
     from PIL import Image, ImageOps
 
     try:
-        with Image.open(io.BytesIO(content)) as image:
+        # Solo los formatos que se pueden subir: los demás lectores de Pillow no hacen falta.
+        with Image.open(io.BytesIO(content), formats=("JPEG", "PNG", "WEBP", "GIF")) as image:
             image.draft("RGB", (_MAX_SIDE, _MAX_SIDE))  # un JPG enorme se abre ya reducido
             if image.width * image.height > _MAX_PIXELS:
                 return None

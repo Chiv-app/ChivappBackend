@@ -178,3 +178,9 @@ def test_subida_a_meta(monkeypatch):
     assert wa.upload_image(phone_number_id="109", access_token="t", content=b"x") == "77"
     assert seen["url"].endswith("/109/media") and seen["data"]["messaging_product"] == "whatsapp"
     assert endpoints.send_attachments is media.send_attachments
+
+
+def test_solo_abre_los_formatos_que_se_pueden_subir():
+    assert media.whatsapp_image(_image("TIFF", (10, 10))) is None
+    for fmt in ("JPEG", "PNG", "WEBP", "GIF"):
+        assert media.whatsapp_image(_image(fmt, (10, 10)))
