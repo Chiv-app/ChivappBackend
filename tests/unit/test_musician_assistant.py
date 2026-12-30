@@ -196,6 +196,10 @@ def test_solo_se_ignora_a_los_bloqueados_y_a_integrantes_si_el_musico_lo_pide():
         def all(self):
             return [SimpleNamespace(fullname="Juan Trompeta", phone="911222333")]
 
+        def first(self):
+            # Sin contacto de WhatsApp guardado: se compara solo por número.
+            return None
+
     class DummyDB:
         def query(self, model):
             return DummyQuery()
