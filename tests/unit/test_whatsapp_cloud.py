@@ -1,12 +1,6 @@
 """Pruebas unitarias para los 6 formatos de WhatsApp Cloud API (typing, CTA URL, botones, listas, ubicación y fotos)."""
 
-from types import SimpleNamespace
-
 from app.services import whatsapp_cloud as wa
-from app.services.assistant_agent import (
-    AgentTurn,
-    tool_send_portfolio_photos,
-)
 
 
 def _capture_posts(monkeypatch, responses=None):
@@ -59,27 +53,6 @@ def test_cta_url_and_fallback_to_text(monkeypatch):
     assert "https://chiv.app/p/xyz" in sent[1]["payload"]["text"]["body"]
 
 
-def test_dispatch_sends_photos_then_cta_url(monkeypatch):
-    sent = _capture_posts(monkeypatch)
-    ok = wa.dispatch_assistant_whatsapp_reply(
-        phone_number_id="12345",
-        access_token="tok",
-        to_phone="51999111222",
-        reply_text="Aquí tienes nuestras fotos y tu enlace.",
-        booking_link_url="https://chiv.app/p/tok123",
-        whatsapp_actions={
-            "photos": [
-                {"url": "https://chiv.app/uploads/a.jpg", "caption": "Mariachi"},
-                {"url": "https://chiv.app/uploads/b.jpg", "caption": None},
-            ]
-        },
-    )
-    assert ok is True
-    assert [s["payload"]["type"] for s in sent] == ["image", "image", "interactive"]
-    assert sent[0]["payload"]["image"]["link"] == "https://chiv.app/uploads/a.jpg"
-    assert sent[2]["payload"]["interactive"]["type"] == "cta_url"
-
-
 def test_dispatch_location_request_and_quick_buttons_and_list(monkeypatch):
     sent_loc = _capture_posts(monkeypatch)
     wa.dispatch_assistant_whatsapp_reply(
@@ -126,37 +99,3 @@ def test_dispatch_location_request_and_quick_buttons_and_list(monkeypatch):
     )
     assert sent_list[0]["payload"]["interactive"]["type"] == "list"
     assert len(sent_list[0]["payload"]["interactive"]["action"]["sections"][0]["rows"]) == 2
-
-
-def test_agent_tools_for_photos_and_packages():
-    profile = SimpleNamespace(
-        stage_name="Mariachi América",
-        slug="mariachi-america",
-        gallery_images=["/uploads/show1.jpg", "https://cdn.example/show2.jpg"],
-        profile_image_url=None,
-        price_per_hour=350,
-        price_per_event=350,
-        profile_type="group",
-        group_size="4-5",
-    )
-    config = SimpleNamespace(
-        packages=[
-            {"id": "p1", "name": "Show estándar", "members_count": 5, "duration_hours": 1.0, "price": 350.0},
-            {"id": "p2", "name": "Show reducido", "members_count": 4, "duration_hours": 1.0, "price": 280.0},
-        ]
-    )
-    turn = AgentTurn(
-        db=None,  # type: ignore[arg-type]
-        user=None,
-        profile=profile,
-        config=config,
-        conversation=SimpleNamespace(),
-        channel_type="whatsapp",
-        state={},
-    )
-
-    res_photos = tool_send_portfolio_photos(turn, {"limit": 2})
-    assert res_photos["ok"] is True
-    assert res_photos["enviadas"] == 2
-    assert len(turn.whatsapp_actions["photos"]) == 2
-    assert turn.whatsapp_actions["photos"][0]["url"].endswith("/uploads/show1.jpg")

@@ -18,6 +18,7 @@ from app.models.contractor_recommendation import ContractorRecommendation
 from app.models.user import User, UserRole
 from app.models.musician_profile import AvailabilityType, MusicianProfile
 from app.models.musician_media import MusicianMedia, MediaType
+from app.services.assistant_media import gallery_images
 from app.models.contractor_profile import ContractorProfile
 from app.models.profile_status import ProfileStatus
 from app.schemas.profiles import (
@@ -171,7 +172,7 @@ def _to_musician_list_out(
     if preloaded_images is not None:
         gallery = list(preloaded_images) if preloaded_images else list(profile.gallery_images or [])
     else:
-        gallery = _musician_gallery_images(db, profile)
+        gallery = gallery_images(db, profile)
     # Ensure profile photo is first in the carousel when present.
     if profile.profile_image_url and profile.profile_image_url not in gallery:
         gallery = [profile.profile_image_url, *gallery]
@@ -240,26 +241,6 @@ def _musician_public_reviews(
     return reviews
 
 
-def _musician_gallery_images(db: Session, profile: MusicianProfile) -> list[str]:
-    """Prefer uploaded media gallery; fall back to legacy profile.gallery_images."""
-    media_urls = [
-        row.url
-        for row in (
-            db.query(MusicianMedia)
-            .filter(
-                MusicianMedia.musician_id == profile.id,
-                MusicianMedia.type == MediaType.image,
-            )
-            .order_by(MusicianMedia.order_index.asc(), MusicianMedia.created_at.asc())
-            .all()
-        )
-        if row.url
-    ]
-    if media_urls:
-        return media_urls
-    return list(profile.gallery_images or [])
-
-
 def _to_musician_public_out(
     db: Session, profile: MusicianProfile
 ) -> MusicianProfilePublicOut:
@@ -288,7 +269,7 @@ def _to_musician_public_out(
         rating_avg=float(profile.rating_avg) if profile.rating_avg is not None else None,
         rating_count=profile.rating_count,
         profile_image_url=profile.profile_image_url,
-        gallery_images=_musician_gallery_images(db, profile),
+        gallery_images=gallery_images(db, profile),
         videos=profile.videos or [],
         showreel_video_url=getattr(profile, "showreel_video_url", None),
         instagram_url=profile.instagram_url,

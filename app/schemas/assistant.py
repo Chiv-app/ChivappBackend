@@ -1,8 +1,12 @@
-from datetime import datetime
+import re
+from datetime import date, datetime
 from typing import Any, Literal, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.services.assistant_dates import HOLIDAY_KEYS, holiday_name
+from app.services.assistant_path import CASE_ACTIONS, STEP_ACTIONS
 
 
 class AssistantPackageItem(BaseModel):
@@ -27,6 +31,97 @@ class EscalationRulesItem(BaseModel):
     big_event_guests: int = Field(default=100, ge=10, le=5000)
     special_date_on: bool = False
     unknown_question_on: bool = True
+
+
+class SpecialDateItem(BaseModel):
+    """Una fecha especial: una conocida (`holiday`) ajustada por el músico, o un día o rango suyo."""
+
+    id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(default="", max_length=80)
+    holiday: Optional[str] = None
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+    yearly: bool = True
+    action: Literal["quote", "handoff", "closed"] = "quote"
+    surcharge_kind: Literal["general", "none", "percent", "amount"] = "general"
+    surcharge_value: float = Field(default=0.0, ge=0.0, le=10000.0)
+    note: Optional[str] = Field(default=None, max_length=300)
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.holiday:
+            if self.holiday not in HOLIDAY_KEYS:
+                raise ValueError("Esa fecha conocida no existe.")
+            self.name, self.start_date, self.end_date, self.yearly = holiday_name(self.holiday), None, None, True
+        else:
+            self.name = self.name.strip()
+            if len(self.name) < 2:
+                raise ValueError("Escribe el nombre de la fecha especial.")
+            if self.start_date is None:
+                raise ValueError(f"Elige el día de «{self.name}».")
+            if self.end_date and not 0 <= (self.end_date - self.start_date).days <= 92:
+                raise ValueError(f"«{self.name}» debe terminar después de empezar y durar hasta 3 meses.")
+        if self.surcharge_kind == "percent" and self.surcharge_value > 300:
+            raise ValueError(f"El recargo de «{self.name}» puede ser hasta 300 %.")
+        self.note = (self.note or "").strip() or None
+        return self
+
+
+_PUBLIC_URL = re.compile(r"https://[^\s<>\"'@/]+\.[^\s<>\"'@/]{2,}(?:/[^\s<>\"']*)?", re.IGNORECASE)
+
+
+class PathStepItem(BaseModel):
+    """Qué hace el asistente en un momento de la conversación."""
+
+    action: Literal["auto", "message", "link", "call", "callback", "handoff"] = "auto"
+    message: Optional[str] = Field(default=None, max_length=500)
+    url: Optional[str] = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def _check(self):
+        self.message = (self.message or "").strip() or None
+        self.url = (self.url or "").strip() or None if self.action == "link" else None
+        if self.action == "link" and not (self.url and _PUBLIC_URL.fullmatch(self.url)):
+            raise ValueError("Escribe un enlace válido que empiece con https://")
+        if self.action == "message" and not self.message:
+            raise ValueError("Escribe el mensaje que debe enviar tu asistente.")
+        return self
+
+
+class PathCaseItem(PathStepItem):
+    """Un caso propio del músico: «si pasa esto, haz esto»."""
+
+    id: str = Field(..., min_length=1, max_length=64)
+    when: str = Field(..., min_length=5, max_length=200)
+
+    @model_validator(mode="after")
+    def _check_case(self):
+        if self.action not in CASE_ACTIONS:
+            raise ValueError("Elige qué debe hacer tu asistente en ese caso.")
+        return self
+
+
+class ReplyPathItem(BaseModel):
+    steps: dict[Literal["start", "price", "discount", "booking", "call"], PathStepItem] = Field(default_factory=dict)
+    cases: list[PathCaseItem] = Field(default_factory=list, max_length=8)
+    phone: Optional[str] = Field(default=None, max_length=20)
+    call_from: str = Field(default="09:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    call_to: str = Field(default="21:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+
+    @model_validator(mode="after")
+    def _check(self):
+        self.phone = re.sub(r"[\s()-]", "", self.phone or "") or None
+        for key, step in self.steps.items():
+            if step.action not in STEP_ACTIONS[key]:
+                raise ValueError("Esa opción no está disponible en ese momento de la conversación.")
+        if self.phone and not re.fullmatch(r"\+?\d{6,15}", self.phone):
+            raise ValueError("Escribe un teléfono válido para que te llamen.")
+        if any(s.action == "call" for s in [*self.steps.values(), *self.cases]):
+            if not self.phone:
+                raise ValueError("Escribe el teléfono al que te deben llamar.")
+            if self.call_from >= self.call_to:
+                raise ValueError("Tu horario de llamadas debe terminar después de empezar.")
+        return self
 
 
 class NegotiationRulesItem(BaseModel):
@@ -68,6 +163,8 @@ class MusicianAssistantConfigUpdate(BaseModel):
     voice_examples: Optional[list[str]] = Field(default=None, max_length=10)
     escalation_rules: Optional[EscalationRulesItem] = None
     negotiation_rules: Optional[NegotiationRulesItem] = None
+    special_dates: Optional[list[SpecialDateItem]] = Field(default=None, max_length=40)
+    reply_path: Optional[ReplyPathItem] = None
     coverage_center_lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
     coverage_center_lng: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
     coverage_rings: Optional[list[CoverageRingItem]] = Field(default=None, max_length=10)
@@ -87,6 +184,8 @@ class MusicianAssistantConfigOut(MusicianAssistantConfigUpdate):
     ai_engine_active: bool = True
     # Con el perfil sin publicar el asistente no atiende a clientes reales.
     profile_published: bool = True
+    # Teléfono de su cuenta, para proponérselo si elige que lo llamen (no se comparte hasta que lo guarde en su camino).
+    contact_phone: Optional[str] = None
     updated_at: Optional[datetime] = None
 
 
@@ -204,6 +303,14 @@ class AssistantChatTurnRequest(BaseModel):
     client_phone: Optional[str] = Field(default="+51999888777", max_length=40)
 
 
+class AssistantAttachment(BaseModel):
+    type: Literal["image", "video"]
+    url: str
+    title: Optional[str] = None
+    # "failed": no salió por WhatsApp.
+    delivery: Optional[Literal["failed"]] = None
+
+
 class AssistantMessageItem(BaseModel):
     id: str
     sender: Literal["client", "assistant", "musician"]
@@ -213,6 +320,8 @@ class AssistantMessageItem(BaseModel):
     booking_link_token: Optional[str] = None
     # "failed": WhatsApp no aceptó el envío y el cliente no lo recibió.
     delivery: Optional[Literal["failed"]] = None
+    # Fotos y videos del perfil que se enviaron con este mensaje.
+    attachments: Optional[list[AssistantAttachment]] = None
     # Cómo respondió el asistente (herramientas, fragmentos de conocimiento, vueltas). Opcional: la pantalla actual lo ignora.
     trace: Optional[dict] = None
 
@@ -384,6 +493,7 @@ class PreviewQuoteIn(BaseModel):
     zone: Optional[str] = Field(default=None, max_length=120)
     start_time: Optional[str] = Field(default=None, pattern=r"^\d{1,2}:\d{2}$")
     special_date: bool = False
+    event_date: Optional[date] = None
     requested_discount: bool = False
 
 
@@ -393,6 +503,7 @@ class PreviewQuoteOut(BaseModel):
     summary: str
     lines: list[dict[str, Any]]
     out_of_coverage: bool = False
+    closed_date: Optional[str] = None
 
 
 class PreviewCompareIn(BaseModel):

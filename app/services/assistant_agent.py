@@ -35,11 +35,22 @@ from app.core.config import settings
 from app.models.booking_link import BookingLink
 from app.services import assistant_guard
 from app.services.assistant_knowledge import search_knowledge
+from app.services.assistant_media import (
+    MAX_ITEMS,
+    already_sent,
+    find_songs,
+    profile_photos,
+    profile_videos,
+    public_profile_url,
+)
+from app.services import assistant_path as reply_path
+from app.services.assistant_dates import closed_reason, dates_prompt, note_texts, special_date_for
 from app.services.assistant_reservation import (
     clear_location_results,
     end_time_for,
     reconcile_changes,
 )
+from app.services.assistant_resume import CONTINUE_INPUT, PausedStretch, resume_instructions
 from app.services.assistant_training import (
     escalation_reason,
     get_escalation_rules,
@@ -55,7 +66,10 @@ MAX_ROUNDS = 6
 _DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("assistant_agent_deadline", default=None)
 _MAX_CALL_SECONDS = 25.0
 _MIN_CALL_SECONDS = 3.0
-HISTORY_MESSAGES = 12
+# Incluye lo que escribió el músico: con menos, tras una pausa larga se perdía de qué evento hablaban.
+HISTORY_MESSAGES = 24
+# Cuando el músico le devuelve el chat, lee más atrás.
+RESUME_HISTORY_MESSAGES = 60
 INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 # Aviso único al cliente cuando el chat pasa al músico (después de esto el asistente calla en WhatsApp).
 HANDOFF_REPLY = "Ya le avisé al músico: te responderá por aquí en cuanto pueda."
@@ -196,6 +210,58 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "name": "send_videos",
+        "description": (
+            "Envía videos reales del músico por WhatsApp. Úsala cuando el cliente pida videos o quiera ver u oír cómo "
+            "tocan. Si pide más, llámala otra vez: no repite los que ya recibió."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Cantidad de videos a enviar (1 a 3, por defecto 1)."}
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "find_song",
+        "description": (
+            "Busca una canción en el repertorio del músico y, si tiene video, lo envía. Úsala cuando el cliente pregunte "
+            "si tocan una canción o quiera escucharla."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"title": {"type": "string", "description": "Título de la canción, sin el artista."}},
+            "required": ["title"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "follow_path",
+        "description": (
+            "Aplica lo que el músico definió para un momento o caso de la conversación. Úsala solo cuando el camino del "
+            "músico te lo indique."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"moment": {"type": "string", "description": "«call» o el caso, por ejemplo «case_1»."}},
+            "required": ["moment"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "request_callback",
+        "description": "Avisa al músico cuándo debe llamar al cliente. Úsala cuando el cliente diga el día o la hora para la llamada.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "when": {"type": "string", "description": "Cuándo llamarlo, con sus palabras, y el número si dio otro."}
+            },
+            "required": ["when"],
+        },
+    },
 ]
 
 
@@ -220,8 +286,11 @@ class AgentTurn:
     handed_off: bool = False
     discount_counted: bool = False
     escalation: str | None = None  # motivo por el que las reglas del músico piden derivar
+    resume: Any = None  # `PausedStretch` si el músico le devolvió el chat y pidió retomarlo
     calendar_unverified: bool = False  # no se pudo leer su Google Calendar: no se confirma ninguna fecha
     whatsapp_actions: dict[str, Any] = field(default_factory=dict)
+    path_texts: list[str] = field(default_factory=list)  # lo que el músico escribió para este momento, tal cual
+    path_ran: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 # --- Herramientas ---
@@ -359,13 +428,80 @@ def tool_update_reservation(turn: AgentTurn, args: dict[str, Any]) -> dict[str, 
         get_escalation_rules(turn.config),
         guests_count=state.get("guests_count"),
         event_date=_parse_date(state.get("event_date")),
+        config=turn.config,
     )
+    special = special_date_for(turn.config, _parse_date(state.get("event_date")))
+    if special:
+        result["fecha_especial"] = {"nombre": special["name"], "nota": special["note"] or None}
+    if special and special["action"] == "closed":
+        turn.escalation = None
+        result["accion"] = "El músico no atiende ese día: díselo y ofrécele otra fecha. No lo derives ni cotices."
     if turn.escalation:
         result["accion"] = f"{turn.escalation}. El músico atiende este evento personalmente: llama a handoff_to_musician."
     return result
 
 
+def _escalate(turn: AgentTurn, reason: str) -> None:
+    from app.services.musician_assistant import escalate_to_musician
+
+    escalate_to_musician(
+        turn.db,
+        user=turn.user,
+        conversation=turn.conversation,
+        reason=reason,
+        message=f"Un cliente ({turn.conversation.client_name or turn.conversation.client_phone or 'Chat'}): {reason}",
+    )
+    turn.handed_off = True
+
+
+def _follow_path(turn: AgentTurn, key: str, *, asked_now: bool = False) -> dict[str, Any] | None:
+    """Aplica una sola vez por turno lo que el músico definió para ese momento. None = sigue lo automático."""
+    from app.services.musician_assistant import get_lima_now
+
+    if key in turn.path_ran:
+        return turn.path_ran[key]
+    outcome = reply_path.run_step(
+        turn.config, turn.conversation, turn.state, key, now=get_lima_now(), asked_now=asked_now and turn.resume is None
+    )
+    if outcome is None:
+        return None
+    if outcome.text and outcome.text not in turn.path_texts:
+        turn.path_texts.append(outcome.text)
+    if outcome.handoff and not turn.handed_off:
+        _escalate(turn, outcome.handoff)
+    turn.path_ran[key] = {"camino_del_musico": key, "accion": reply_path.instruction(outcome, key)}
+    return turn.path_ran[key]
+
+
+def tool_follow_path(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
+    key = str(args.get("moment") or "").strip()
+    if key != "call" and not key.startswith("case_"):
+        return {"error": "Ese momento no existe."}
+    return _follow_path(turn, key, asked_now=key == "call") or {"error": "El músico no definió nada para ese momento."}
+
+
+def tool_request_callback(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
+    when = str(args.get("when") or "").strip()
+    if not when:
+        return {"error": "Falta cuándo llamarlo: pregúntaselo."}
+    turn.state.pop("callback_pending", None)
+    _escalate(turn, reply_path.callback_reason(turn.conversation, when))
+    return {"ok": True, "aviso": "Ya se le avisó al músico: dile al cliente que lo llamará en ese momento."}
+
+
 def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
+    """El precio, o lo que el músico definió para cuando pidan el precio o una rebaja."""
+    if args.get("wants_discount") and reply_path.step_action(turn.config, "discount") != "auto":
+        return _follow_path(turn, "discount", asked_now=True) or {}
+    if not reply_path.hides_price(turn.config):
+        return _calculate_quote(turn, args)
+    # Se calcula solo para saber si está fuera de sus zonas: el monto no llega al modelo.
+    if _calculate_quote(turn, {}).get("accion"):
+        return {"fuera_de_cobertura": True, "accion": "El evento está fuera de las zonas del músico: llama a handoff_to_musician."}
+    return _follow_path(turn, "price", asked_now=reply_path.asks_price(turn.user_message)) or {}
+
+
+def _calculate_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
     from app.services.musician_assistant import (
         calculate_smart_quote,
         cheaper_option,
@@ -435,6 +571,8 @@ def tool_quote(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
             state["members_count"] = option["members_count"]
             note = f"Se ofrece un paquete más económico: {option['package_name']}."
         elif float(turn.config.max_discount_amount or 0) > 0 or float(turn.config.max_discount_percent or 0) > 0:
+            if reply_path.step_action(turn.config, "discount") != "auto":
+                return _follow_path(turn, "discount", asked_now=True) or {}
             asks_discount = True
             note = "No hay un paquete más económico."
         else:
@@ -516,7 +654,7 @@ def tool_check_availability(turn: AgentTurn, _args: dict[str, Any]) -> dict[str,
     if not ev_date or not start:
         return {"error": "Faltan la fecha y la hora para revisar la agenda.", "missing": _missing(turn)}
     end = _event_end(turn, start)
-    ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, end)
+    ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, end, turn.config)
     if reason == CALENDAR_UNVERIFIED:
         return _calendar_unverified(turn)
     turn.state["availability_ok"] = bool(ok)
@@ -536,17 +674,16 @@ def _calendar_unverified(turn: AgentTurn) -> dict[str, Any]:
     }
 
 
-def _musician_offer(turn: AgentTurn) -> list[float]:
+def musician_offer(conversation: Any, limit: int = HISTORY_MESSAGES) -> list[float]:
     """Montos que el músico escribió al cliente después del último enlace: pudo acordar otro precio con él."""
     amounts: list[float] = []
-    for message in (turn.conversation.messages or [])[-HISTORY_MESSAGES:]:
+    for message in (conversation.messages or [])[-limit:]:
         if not isinstance(message, dict):
             continue
         if message.get("booking_link_token"):
             amounts = []
         elif message.get("sender") == "musician":
-            text_value = str(message.get("text") or "")
-            amounts += assistant_guard.amounts_in(text_value) + assistant_guard.bare_amounts_in(text_value)
+            amounts += assistant_guard.musician_amounts(str(message.get("text") or ""))
     return amounts
 
 
@@ -595,17 +732,18 @@ def tool_create_booking_link(turn: AgentTurn, _args: dict[str, Any]) -> dict[str
         get_escalation_rules(turn.config),
         guests_count=turn.state.get("guests_count"),
         event_date=_parse_date(turn.state.get("event_date")),
-    ):
+        config=turn.config,
+    ) and not closed_reason(turn.config, _parse_date(turn.state.get("event_date"))):
         # Aunque el músico haya reactivado la IA, el precio de este evento lo acuerda él.
         return {"error": "Este evento lo atiende el músico: no crees el enlace. Dile al cliente que él se lo enviará."}
     if turn.quote_result is None or turn.quote_result.get("out_of_coverage"):
-        quote_result = tool_quote(turn, {})
+        quote_result = _calculate_quote(turn, {})
         if quote_result.get("fuera_de_cobertura"):
             return {"error": "El evento está fuera de cobertura: usa handoff_to_musician."}
     ev_date = _parse_date(turn.state.get("event_date"))
     start = _parse_time(turn.state.get("start_time"))
     end = _event_end(turn, start)
-    ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, end)
+    ok, reason = check_profile_availability_summary(turn.db, turn.profile, ev_date, start, end, turn.config)
     if reason == CALENDAR_UNVERIFIED:
         return _calendar_unverified(turn)
     turn.state["availability_ok"] = bool(ok)
@@ -614,9 +752,12 @@ def tool_create_booking_link(turn: AgentTurn, _args: dict[str, Any]) -> dict[str
         if own:
             return own
         return {"error": f"El músico no está libre en ese horario: {reason}"}
+    path = _follow_path(turn, "booking", asked_now="update_reservation" in turn.tools_used)
+    if path is not None:
+        return path
     # El precio del enlace siempre sale de una cotización con los datos actuales.
-    quote_result = tool_quote(turn, {})
-    offered = _musician_offer(turn)
+    quote_result = _calculate_quote(turn, {})
+    offered = musician_offer(turn.conversation, _history_limit(turn))
     if offered and round(float(turn.quote_result["final_price"]), 2) not in offered:
         return {
             "error": "El músico le escribió al cliente otro precio: no crees el enlace ni confirmes un monto. "
@@ -655,17 +796,13 @@ def tool_ask_musician(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def tool_handoff(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
-    from app.services.musician_assistant import escalate_to_musician
-
-    reason = str(args.get("reason") or "El asistente necesita tu ayuda.").strip()[:255]
-    escalate_to_musician(
-        turn.db,
-        user=turn.user,
-        conversation=turn.conversation,
-        reason=reason,
-        message=f"Un cliente ({turn.conversation.client_name or turn.conversation.client_phone or 'Chat'}): {reason}",
-    )
-    turn.handed_off = True
+    if turn.path_ran and not turn.handed_off and not turn.escalation and not (turn.quote_result or {}).get("out_of_coverage"):
+        return {"error": "El músico ya definió qué hacer aquí: sigue esa indicación, sin derivar."}
+    if not turn.escalation and reply_path.wants_call(turn.user_message):
+        path = _follow_path(turn, "call", asked_now=True)
+        if path is not None:
+            return path
+    _escalate(turn, str(args.get("reason") or "El asistente necesita tu ayuda.").strip()[:255])
     return {"ok": True, "aviso": "Ya se le avisó al músico; dile al cliente que le responderá por aquí."}
 
 
@@ -688,8 +825,10 @@ def tool_reset_reservation(turn: AgentTurn, _args: dict[str, Any]) -> dict[str, 
         "discount_round",
         "date_conflict",
         "escalation_seen",
+        "callback_pending",
     ):
         turn.state.pop(key, None)
+    turn.state["path_done"] = [k for k in turn.state.get("path_done") or [] if k == "start"]
     turn.conversation.last_booking_link_id = None
     turn.booking_link = None
     turn.booking_link_url = None
@@ -745,57 +884,71 @@ def tool_check_booking_status(turn: AgentTurn, _args: dict[str, Any]) -> dict[st
     }
 
 
-def _public_media_url(raw_url: str | None) -> str | None:
-    clean = str(raw_url or "").strip()
-    if not clean:
-        return None
-    if clean.startswith(("https://", "http://")):
-        return clean
-    if clean.startswith("/"):
-        base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
-        return f"{base}{clean}"
-    return None
+def _attach(turn: AgentTurn, kind: str, items: list[tuple[str, str | None]]) -> list[str]:
+    """Deja listos los que el cliente aún no recibió (máx. 3 por tipo) y devuelve cuáles son."""
+    attached = turn.whatsapp_actions.setdefault("attachments", [])
+    skip = already_sent(turn.conversation) | {a["url"] for a in attached}
+    room = MAX_ITEMS - sum(a["type"] == kind for a in attached)
+    fresh = [(url, title) for url, title in items if url not in skip][: max(0, room)]
+    attached += [{"type": kind, "url": url, "title": title} for url, title in fresh]
+    return [url for url, _ in fresh]
+
+
+def _limit(args: dict[str, Any], default: int) -> int:
+    try:
+        return max(1, min(MAX_ITEMS, int(args.get("limit") or default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _send_from_profile(turn: AgentTurn, kind: str, urls: list[str], args: dict[str, Any], name: str) -> dict[str, Any]:
+    profile_url = public_profile_url(turn.profile)
+    if not urls:
+        return {"ok": False, "enviados": 0, "perfil": profile_url, "aviso": f"El músico aún no cargó {name}. No digas que las envías."}
+    sent = already_sent(turn.conversation)
+    pending = [u for u in urls if u not in sent][: _limit(args, 2 if kind == "image" else 1)]
+    title = None if kind == "image" else f"Video de {getattr(turn.profile, 'stage_name', None) or 'la agrupación'}"
+    fresh = _attach(turn, kind, [(u, title) for u in pending])
+    if not fresh:
+        return {
+            "ok": False,
+            "enviados": 0,
+            "perfil": profile_url,
+            "aviso": f"El cliente ya recibió en este chat todo lo que hay de {name}: díselo y compártele el perfil.",
+        }
+    return {
+        "ok": True,
+        "enviados": len(fresh),
+        "perfil": profile_url,
+        "aviso": f"El sistema envía {len(fresh)} de {name} junto con tu respuesta. No escribas sus enlaces.",
+    }
 
 
 def tool_send_portfolio_photos(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
-    try:
-        limit = max(1, min(3, int(args.get("limit") or 2)))
-    except (TypeError, ValueError):
-        limit = 2
+    return _send_from_profile(turn, "image", profile_photos(turn.db, turn.profile), args, "fotos")
 
-    candidates: list[str] = []
-    for raw in list(getattr(turn.profile, "gallery_images", None) or []):
-        url = _public_media_url(raw)
-        if url and url not in candidates:
-            candidates.append(url)
-    if not candidates:
-        avatar = _public_media_url(getattr(turn.profile, "profile_image_url", None))
-        if avatar:
-            candidates.append(avatar)
 
-    selected = candidates[:limit]
-    stage_name = getattr(turn.profile, "stage_name", None) or "Nuestra agrupación"
-    frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
-    slug = str(getattr(turn.profile, "slug", None) or "").strip()
-    profile_url = f"{frontend_base}/{slug}" if slug else None
+def tool_send_videos(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
+    return _send_from_profile(turn, "video", profile_videos(turn.db, turn.profile), args, "videos")
 
-    if not selected:
+
+def tool_find_song(turn: AgentTurn, args: dict[str, Any]) -> dict[str, Any]:
+    found = find_songs(turn.profile, str(args.get("title") or ""))
+    if not found:
         return {
-            "ok": False,
-            "enviadas": 0,
-            "perfil": profile_url,
-            "aviso": "Este perfil aún no tiene fotos cargadas en la galería.",
+            "encontradas": [],
+            "aviso": "No figura en el repertorio guardado, que puede no estar completo: no digas que la tocan ni que no. "
+            "Llama a `ask_musician`.",
         }
-
-    turn.whatsapp_actions["photos"] = [
-        {"url": u, "caption": f"Presentación de {stage_name}" if idx == 0 else None}
-        for idx, u in enumerate(selected)
-    ]
+    sent = already_sent(turn.conversation)
+    fresh = _attach(turn, "video", [(str(s["url"]), s["title"]) for s in found if s["url"]])
     return {
-        "ok": True,
-        "enviadas": len(selected),
-        "perfil": profile_url,
-        "aviso": f"Se adjuntaron {len(selected)} foto(s) reales del portafolio para enviar por WhatsApp.",
+        "encontradas": [
+            {"titulo": s["title"], "video": "se envía ahora" if s["url"] in fresh else "ya lo recibió" if s["url"] in sent else "no tiene"}
+            for s in found
+        ],
+        "aviso": "Sí está en su repertorio."
+        + (" El sistema envía el video junto con tu respuesta: no escribas su enlace." if fresh else ""),
     }
 
 
@@ -810,6 +963,10 @@ TOOL_FUNCTIONS = {
     "reset_reservation": tool_reset_reservation,
     "check_booking_status": tool_check_booking_status,
     "send_portfolio_photos": tool_send_portfolio_photos,
+    "send_videos": tool_send_videos,
+    "find_song": tool_find_song,
+    "follow_path": tool_follow_path,
+    "request_callback": tool_request_callback,
 }
 
 
@@ -830,6 +987,10 @@ def execute_tool(turn: AgentTurn, name: str, args: dict[str, Any]) -> dict[str, 
 # --- Mensaje del sistema e historial ---
 
 
+def _history_limit(turn: AgentTurn) -> int:
+    return RESUME_HISTORY_MESSAGES if turn.resume else HISTORY_MESSAGES
+
+
 def build_system_prompt(turn: AgentTurn) -> str:
     from app.services.musician_assistant import _WEEKDAY_NAMES, _human_date, get_lima_now
 
@@ -842,16 +1003,19 @@ def build_system_prompt(turn: AgentTurn) -> str:
     )
     from_musician = [
         str(m.get("text") or "").strip()[:300]
-        for m in (turn.conversation.messages or [])[-HISTORY_MESSAGES:]
+        for m in (turn.conversation.messages or [])[-_history_limit(turn):]
         if isinstance(m, dict) and m.get("sender") == "musician" and str(m.get("text") or "").strip()
     ]
     musician_line = (
         "Lo que el músico ya le escribió personalmente a este cliente (respétalo y no lo contradigas; si acordó otro "
-        f"precio, usa handoff_to_musician): {' | '.join(f'«{t}»' for t in from_musician[-5:])}\n"
+        f"precio, usa handoff_to_musician): {' | '.join(f'«{t}»' for t in from_musician[-10:])}\n"
         if from_musician
         else ""
     )
-    state = {k: v for k, v in turn.state.items() if v not in (None, "") and k not in {"quote_summary"}}
+    hidden = {"quote_summary", "path_done", "callback_pending"}
+    if reply_path.hides_price(config):
+        hidden.add("calculated_price")
+    state = {k: v for k, v in turn.state.items() if v not in (None, "") and k not in hidden}
     frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
     profile_slug = str(getattr(profile, "slug", None) or "").strip()
     profile_url_line = (
@@ -869,7 +1033,7 @@ def build_system_prompt(turn: AgentTurn) -> str:
         "Reglas:\n"
         "1. Nunca inventes precios, fechas, disponibilidad ni condiciones. Los precios salen solo de `quote`, la agenda "
         "de `check_availability`, y el pago, la cancelación, lo que incluye el show y el repertorio de `search_knowledge`. "
-        "Si pide fotos o ver cómo lucen, llama a `send_portfolio_photos` y compártele también el enlace del perfil público en Chivapp (si existe). "
+        "Si pide fotos o ver cómo lucen, llama a `send_portfolio_photos`; si pide videos o ver y oír cómo tocan, a `send_videos`; si pregunta por una canción, a `find_song`. Comparte también el enlace del perfil público en Chivapp (si existe). "
         "Si no encuentras un dato, llama a `ask_musician` con la duda y dile que el músico se lo confirmará.\n"
         "2. Cuando el cliente dé datos de la reserva, llama a `update_reservation` con lo que dijo en este mensaje. Si "
         "devuelve problemas, acláralos con el cliente antes de seguir. Si indica que quiere cotizar un evento NUEVO o distinto al anterior, llama primero a `reset_reservation`.\n"
@@ -882,17 +1046,24 @@ def build_system_prompt(turn: AgentTurn) -> str:
         "con una persona, usa `handoff_to_musician`.\n"
         "7. Responde en español, cálido y breve (máximo 4 líneas). No saludes otra vez si la conversación ya empezó. "
         "Usa un solo asterisco para negritas. Nunca incluyas tu razonamiento interno ni notas para ti mismo en la respuesta.\n\n"
+        f"{reply_path.path_prompt(config, turn.state)}"
+        f"{dates_prompt(config, today)}"
         f"Instrucciones del músico: {config.custom_instructions or 'Sé amable, claro y conciso.'}\n"
         f"Estilo: {tone_prompt(config)}\n"
         f"{musician_line}"
         f"Estado actual de la reserva: {json.dumps(state, ensure_ascii=False, default=str)}"
+        f"{resume_instructions(bool(turn.user_message)) if turn.resume else ''}"
     )
 
 
-def build_history(conversation: Any) -> list[dict[str, Any]]:
-    """Últimos mensajes de la conversación (sin el actual) como pasos de entrada."""
+def build_history(conversation: Any, *, current: int = 1, limit: int = HISTORY_MESSAGES) -> list[dict[str, Any]]:
+    """Últimos mensajes de la conversación como pasos de entrada, sin los `current` finales (los que se contestan ahora).
+
+    Lo que escribió el músico va en su lugar, del lado del negocio: para el cliente es el mismo número. El mensaje del
+    sistema le dice al modelo cuáles son suyos.
+    """
     messages = [m for m in (conversation.messages or []) if isinstance(m, dict)]
-    previous = messages[:-1][-HISTORY_MESSAGES:]
+    previous = messages[: len(messages) - current][-limit:]
     steps: list[dict[str, Any]] = []
     for message in previous:
         text_value = str(message.get("text") or "").strip()
@@ -900,7 +1071,7 @@ def build_history(conversation: Any) -> list[dict[str, Any]]:
             continue
         if message.get("sender") == "client":
             steps.append({"type": "user_input", "content": text_value})
-        elif message.get("sender") == "assistant":
+        elif message.get("sender") in ("assistant", "musician"):
             steps.append({"type": "model_output", "content": [{"type": "text", "text": text_value}]})
     return steps
 
@@ -968,16 +1139,17 @@ def _configured_amounts(config: Any) -> list[float]:
     for zone in config.zone_surcharges or []:
         if isinstance(zone, dict) and zone.get("surcharge") is not None:
             amounts.append(float(zone["surcharge"]))
+    for note in note_texts(config):
+        amounts += assistant_guard.musician_amounts(note)
     return amounts
 
 
-def _amounts_already_said(conversation: Any) -> list[float]:
+def _amounts_already_said(conversation: Any, limit: int = HISTORY_MESSAGES) -> list[float]:
     """Precios que el cliente ya recibió en este chat: repetirlos no es inventar un monto."""
     amounts: list[float] = []
-    for message in (conversation.messages or [])[-HISTORY_MESSAGES:]:
+    for message in (conversation.messages or [])[-limit:]:
         if isinstance(message, dict) and message.get("sender") in ("assistant", "musician"):
-            text_value = str(message.get("text") or "")
-            amounts += assistant_guard.amounts_in(text_value) + assistant_guard.bare_amounts_in(text_value)
+            amounts += assistant_guard.musician_amounts(str(message.get("text") or ""))
     return amounts
 
 
@@ -987,6 +1159,24 @@ def _link_reply(turn: AgentTurn) -> str:
         f"¡Listo! El total es *S/ {total:,.2f}*. Con este enlace revisas los datos, firmas y pagas para separar tu fecha. "
         "Vence en 24 horas."
     )
+
+
+def _apply_missed_steps(turn: AgentTurn, callback_was_pending: bool) -> None:
+    """El camino del músico se cumple aunque el modelo no haya usado la herramienta."""
+    from app.services.musician_assistant import _extract_fields_heuristic
+
+    text = turn.user_message
+    if callback_was_pending and turn.state.get("callback_pending") and reply_path.answers_callback(text):
+        tool_request_callback(turn, {"when": text})
+    elif reply_path.wants_call(text) and reply_path.step_action(turn.config, "call") != "auto":
+        _follow_path(turn, "call", asked_now=True)
+    elif _extract_fields_heuristic(text).get("requested_discount") and reply_path.step_action(turn.config, "discount") != "auto":
+        _follow_path(turn, "discount", asked_now=True)
+    elif reply_path.asks_price(text) and reply_path.hides_price(turn.config) and "search_knowledge" not in turn.tools_used:
+        _follow_path(turn, "price", asked_now=True)
+    elif not _missing(turn) and turn.state.get("availability_ok") and turn.booking_link is None:
+        if reply_path.step_action(turn.config, "booking") != "auto":
+            _follow_path(turn, "booking")
 
 
 def _lima_today():
@@ -1004,6 +1194,7 @@ def run_agent_turn(
     conversation: Any,
     user_message: str,
     channel_type: str,
+    resume: PausedStretch | None = None,
 ) -> dict[str, Any] | None:
     """Atiende el turno con el modelo y las herramientas. None = que lo atienda el motor por reglas."""
     if not (getattr(settings, "GEMINI_API_KEY", None) or "").strip():
@@ -1020,9 +1211,13 @@ def run_agent_turn(
         channel_type=channel_type,
         state=dict(conversation.extracted_data or {}),
         user_message=user_message,
+        resume=resume,
     )
     system_prompt = build_system_prompt(turn)
-    steps: list[dict[str, Any]] = [*build_history(conversation), {"type": "user_input", "content": user_message}]
+    steps: list[dict[str, Any]] = [
+        *build_history(conversation, current=resume.pending_count if resume else 1, limit=_history_limit(turn)),
+        {"type": "user_input", "content": user_message or CONTINUE_INPUT},
+    ]
     started = datetime.utcnow()
     _DEADLINE.set(_time.monotonic() + int(settings.ASSISTANT_AGENT_TIME_BUDGET_SECONDS))
     rounds = 0
@@ -1051,11 +1246,14 @@ def run_agent_turn(
             continue
         reply = _final_text(response)
         break
-    if not reply and not turn.handed_off:
+    if not turn.path_ran and not turn.handed_off and not turn.escalation and resume is None:
+        _apply_missed_steps(turn, bool((conversation.extracted_data or {}).get("callback_pending")))
+    if not reply and not turn.handed_off and not turn.path_texts:
         conversation.extracted_data = turn.state  # lo que el cliente ya dijo no se pierde aunque el modelo falle
         if not turn.booking_link_url:
             return None
         reply = _link_reply(turn)
+    closed = closed_reason(config, _parse_date(turn.state.get("event_date")))
     forced_reason = turn.escalation or (
         _out_of_coverage_reason() if (turn.quote_result or {}).get("out_of_coverage") else None
     )
@@ -1063,6 +1261,8 @@ def run_agent_turn(
         from app.services.musician_assistant import CALENDAR_UNVERIFIED
 
         forced_reason = CALENDAR_UNVERIFIED
+    if closed:
+        forced_reason = None  # ese día no atiende: se le ofrece otra fecha
     if not turn.handed_off and forced_reason and not _handoff_already_seen(turn, forced_reason):
         # Igual que el motor por reglas: fuera de cobertura o un evento que el músico quiere atender él se deriva
         # siempre, aunque el modelo no lo haya pedido.
@@ -1083,10 +1283,12 @@ def run_agent_turn(
             allowed_urls.append(f"{frontend_base}/p/{existing.token}")
     if turn.booking_link_url:
         allowed_urls.append(turn.booking_link_url)
+    allowed_urls += reply_path.path_urls(config)
+    hides_price = reply_path.hides_price(config)
     problems = assistant_guard.check_reply(
         reply,
         tool_results=turn.tool_results,
-        configured_amounts=[*_configured_amounts(config), *_amounts_already_said(conversation)],
+        configured_amounts=[*([] if hides_price else _configured_amounts(config)), *_amounts_already_said(conversation, _history_limit(turn))],
         allowed_urls=allowed_urls,
         today=_lima_today(),
     )
@@ -1095,12 +1297,21 @@ def run_agent_turn(
         if problems or not reply:
             logger.warning("Se envía el aviso fijo de derivación: %s", "; ".join(problems) or "sin respuesta del modelo")
             reply, problems = HANDOFF_REPLY, []
-        elif not re.search(r"m[uú]sico", reply, flags=re.IGNORECASE):
+        elif not turn.path_texts and not re.search(r"m[uú]sico", reply, flags=re.IGNORECASE):
             reply = f"{reply}\n\n{HANDOFF_REPLY}"
     elif problems and turn.booking_link_url:
         # El enlace ya existe y su precio salió del sistema: se envía con un texto fijo en vez de perderlo.
         logger.warning("Se envía el enlace con texto fijo: %s", "; ".join(problems))
         reply, problems = _link_reply(turn), []
+    elif turn.path_texts and (problems or not reply):
+        # Lo que escribió el músico se envía aunque el modelo falle.
+        logger.warning("Se envía solo el texto del camino: %s", "; ".join(problems) or "sin respuesta del modelo")
+        reply, problems = "", []
+    first_reply = not any(isinstance(m, dict) and m.get("sender") == "assistant" for m in conversation.messages or [])
+    if not problems and first_reply and not turn.handed_off:
+        _follow_path(turn, "start")
+    if not problems:
+        reply = "\n\n".join([p for p in (reply, *(t for t in turn.path_texts if t not in reply)) if p])
     if turn.booking_link_url and turn.booking_link_url not in reply:
         reply = f"{reply}\n\n👉 {turn.booking_link_url}"
     if problems:
@@ -1129,7 +1340,7 @@ def run_agent_turn(
     }
     return {
         "reply": reply,
-        "quote": turn.quote_result,
+        "quote": None if hides_price and not turn.booking_link else turn.quote_result,
         "booking_link": turn.booking_link,
         "booking_link_url": turn.booking_link_url,
         "whatsapp_actions": turn.whatsapp_actions,

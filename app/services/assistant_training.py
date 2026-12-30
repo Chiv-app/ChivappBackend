@@ -33,6 +33,7 @@ from app.models.musician_assistant import (
     AssistantKnowledgeEntry,
     AssistantPendingQuestion,
 )
+from app.services.assistant_dates import closed_reason, special_date_for
 
 DEFAULT_ESCALATION_RULES: dict[str, Any] = {
     "big_event_on": False,
@@ -80,16 +81,16 @@ def get_escalation_rules(config: Any) -> dict[str, Any]:
     return rules
 
 
-def escalation_reason(rules: dict[str, Any], *, guests_count: int | None, event_date: date | None) -> str | None:
+def escalation_reason(
+    rules: dict[str, Any], *, guests_count: int | None, event_date: date | None, config: Any = None
+) -> str | None:
     """Motivo para derivar al músico según sus reglas, o None si el asistente puede seguir."""
-    from app.services.musician_assistant import _is_special_peru_date
-
     if rules.get("big_event_on") and guests_count and guests_count > int(rules.get("big_event_guests") or 0):
         return f"Evento grande: {guests_count} personas (tu límite es {int(rules['big_event_guests'])})"
-    if rules.get("special_date_on"):
-        is_special, label = _is_special_peru_date(event_date)
-        if is_special:
-            return f"Fecha especial: {label}"
+    special = special_date_for(config, event_date)
+    # Lo que definió para esa fecha manda sobre la regla general.
+    if special and (special["action"] == "handoff" or (rules.get("special_date_on") and not special["own"])):
+        return f"Fecha especial: {special['name']}"
     return None
 
 
@@ -288,6 +289,8 @@ SNAPSHOT_FIELDS = (
     ("max_discount_percent", "el descuento en porcentaje"),
     ("escalation_rules", "las reglas de derivación"),
     ("negotiation_rules", "la negociación"),
+    ("special_dates", "las fechas especiales"),
+    ("reply_path", "el camino de respuesta"),
     ("coverage_center_lat", "el punto base"),
     ("coverage_center_lng", "el punto base"),
     ("coverage_rings", "los radios de cobertura"),
@@ -308,9 +311,9 @@ def snapshot_config(config: Any) -> dict[str, Any]:
         value = getattr(config, field, None)
         if field in _NUMERIC_FIELDS:
             value = float(value) if value is not None else None
-        elif field in {"packages", "zone_surcharges", "voice_examples", "coverage_rings"}:
+        elif field in {"packages", "zone_surcharges", "voice_examples", "coverage_rings", "special_dates"}:
             value = list(value or [])
-        elif field in {"escalation_rules", "negotiation_rules"}:
+        elif field in {"escalation_rules", "negotiation_rules", "reply_path"}:
             value = dict(value or {})
         snapshot[field] = value
     return snapshot
@@ -463,6 +466,11 @@ def config_like(profile: Any, payload: Any | None, saved: Any) -> Any:
         negotiation_rules=(
             payload.negotiation_rules.model_dump() if payload.negotiation_rules is not None else saved.negotiation_rules
         ),
+        special_dates=(
+            [d.model_dump(mode="json") for d in payload.special_dates]
+            if payload.special_dates is not None
+            else getattr(saved, "special_dates", None)
+        ),
         coverage_center_lat=payload.coverage_center_lat if payload.coverage_center_lat is not None else saved.coverage_center_lat,
         coverage_center_lng=payload.coverage_center_lng if payload.coverage_center_lng is not None else saved.coverage_center_lng,
         coverage_rings=(
@@ -501,7 +509,7 @@ def _quote_lines(quote: dict[str, Any]) -> list[dict[str, Any]]:
 def preview_quote(profile: Any, config: Any, body: Any) -> dict[str, Any]:
     from app.services.musician_assistant import calculate_smart_quote
 
-    special_date = date(date.today().year, 12, 25) if body.special_date else None
+    special_date = body.event_date or (date(date.today().year, 12, 25) if body.special_date else None)
     quote = calculate_smart_quote(
         profile,
         config,
@@ -518,6 +526,7 @@ def preview_quote(profile: Any, config: Any, body: Any) -> dict[str, Any]:
         "summary": quote["summary"],
         "lines": _quote_lines(quote),
         "out_of_coverage": bool(quote.get("out_of_coverage")),
+        "closed_date": closed_reason(config, special_date),
     }
 
 

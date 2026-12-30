@@ -56,6 +56,9 @@ from app.services.assistant_reservation import (
     reconcile_changes,
     zone_names,
 )
+from app.services.assistant_resume import PausedStretch
+from app.services import assistant_path as reply_path
+from app.services.assistant_dates import closed_reason, special_date_for, surcharge_for
 from app.services.assistant_training import (
     escalation_reason,
     get_escalation_rules,
@@ -252,30 +255,6 @@ def get_or_create_whatsapp_channel(
         db.commit()
         db.refresh(channel)
     return channel
-
-
-def _is_special_peru_date(target_date: date | None) -> tuple[bool, str | None]:
-    if target_date is None:
-        return False, None
-    md = (target_date.month, target_date.day)
-    fixed_holidays = {
-        (1, 1): "Año Nuevo",
-        (2, 14): "Día de San Valentín",
-        (7, 28): "Fiestas Patrias",
-        (7, 29): "Fiestas Patrias",
-        (12, 24): "Nochebuena",
-        (12, 25): "Navidad",
-        (12, 31): "Fin de Año",
-    }
-    if md in fixed_holidays:
-        return True, fixed_holidays[md]
-    # Segundo domingo de mayo (Día de la Madre) y víspera
-    if target_date.month == 5 and target_date.weekday() in (5, 6) and 8 <= target_date.day <= 14:
-        return True, "Día de la Madre"
-    # Tercer domingo de junio (Día del Padre) y víspera
-    if target_date.month == 6 and target_date.weekday() in (5, 6) and 15 <= target_date.day <= 21:
-        return True, "Día del Padre"
-    return False, None
 
 
 def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -568,14 +547,10 @@ def calculate_smart_quote(
             night_surcharge = round(night_amount_cfg, 2)
 
     # 5. Fecha especial
-    is_special, special_label = _is_special_peru_date(event_date)
-    special_pct = float(config.special_date_surcharge_percent or 0.0)
+    special = special_date_for(config, event_date)
+    special_label = special["name"] if special else None
     subtotal_before_special = pkg_price + extra_hours_amount + zone_surcharge + night_surcharge
-    special_date_surcharge = (
-        round(subtotal_before_special * (special_pct / 100.0), 2)
-        if (is_special and special_pct > 0)
-        else 0.0
-    )
+    special_date_surcharge = surcharge_for(config, special, subtotal_before_special)
 
     gross_total = round(subtotal_before_special + special_date_surcharge, 2)
 
@@ -749,12 +724,16 @@ def check_profile_availability_summary(
     event_date: date,
     start_time: time,
     end_time: time | None = None,
+    config: Any = None,
 ) -> tuple[bool, str]:
     """Verifica disponibilidad en Chivapp (todos los perfiles + convocatorias) y Google Calendar.
 
     Si el músico conectó Google Calendar y no se pudo leer, devuelve `(False, CALENDAR_UNVERIFIED)`: no se confirma
-    una fecha que podría estar ocupada.
+    una fecha que podría estar ocupada. Con `config`, tampoco se ofrecen las fechas en que el músico no atiende.
     """
+    closed = closed_reason(config, event_date)
+    if closed:
+        return False, f"Ese día no atendemos ({closed})."
     try:
         assert_musician_available(
             db,
@@ -1854,6 +1833,13 @@ def _info_reply(
     return "\n".join(lines) + footer
 
 
+def _path_reply(profile: MusicianProfile, outcome: reply_path.Outcome) -> str:
+    """Respuesta por reglas cuando toca un momento del camino que definió el músico."""
+    if outcome.handoff:
+        return outcome.text or "¡Gracias! Eso lo ve el músico personalmente. Ya le avisé y te responde por aquí en cuanto pueda."
+    return outcome.text or f"¡Gracias por escribir a **{profile.stage_name or 'nuestra agrupación'}**!"
+
+
 def _build_assistant_reply(**kwargs: Any) -> str:
     """Respuesta del asistente lista para WhatsApp (negritas con un solo asterisco)."""
     return _wa_format(_build_assistant_reply_raw(**kwargs))
@@ -1879,6 +1865,8 @@ def _build_assistant_reply_raw(
     allow_model: bool = True,
     handoff_seen: bool = False,
     own_booking: Booking | None = None,
+    closed_name: str | None = None,
+    hide_price: bool = False,
 ) -> str:
     """Construye la respuesta del asistente (vía Gemini 3.8 Flash si hay API key, o motor conversacional estructurado).
 
@@ -1897,6 +1885,12 @@ def _build_assistant_reply_raw(
 
     if extracted.get("date_conflict"):
         return _date_conflict_message(extracted["date_conflict"])
+
+    if closed_name:
+        return (
+            f"Gracias por escribir a **{stage_name}**. El {_human_date(extracted.get('event_date'))} no atendemos "
+            f"({closed_name}). ¿Te gustaría que revisemos otra fecha?"
+        )
 
     if quote.get("out_of_coverage") and not handoff_seen:
         return (
@@ -2060,20 +2054,25 @@ def _build_assistant_reply_raw(
         intro_parts.append(
             f"✅ Te confirmo que **sí tenemos libre el {_human_date(extracted['event_date'])} a las {_human_time(extracted.get('start_time'))}**."
         )
-    intro_parts.append(f"💰 Según lo que me comentas, la tarifa es: **{quote['summary']}**.")
+    if not hide_price:
+        intro_parts.append(f"💰 Según lo que me comentas, la tarifa es: **{quote['summary']}**.")
     if followup != "info" and repertoire_titles and any(
         k in user_message.lower() for k in ("cancion", "repertorio", "tocan", "temas", "video")
     ):
         intro_parts.append(f"🎵 Tocamos temas como {', '.join(repertoire_titles[:4])} y más.")
     if missing_labels:
         intro_parts.append(
-            f"Para generarte ahora mismo tu enlace de contrato oficial en Chivapp con todo listo, por favor indícame {', '.join(missing_labels)}."
+            f"Para avanzar con tu evento, por favor indícame {', '.join(missing_labels)}."
+            if hide_price
+            else f"Para generarte ahora mismo tu enlace de contrato oficial en Chivapp con todo listo, por favor indícame {', '.join(missing_labels)}."
         )
-    return "\n\n".join(intro_parts)
+    return "\n\n".join(intro_parts) or "¡Gracias! Ya tengo los datos de tu evento."
 
 
 MUSICIAN_TAKEOVER_PAUSE = timedelta(minutes=10)
 OUT_OF_COVERAGE_REASON = "Evento fuera de las zonas de cobertura configuradas"
+# El músico le dio otro precio al cliente y la IA no pudo leer la conversación: no se cotiza encima.
+MUSICIAN_PRICE_REASON = "Ya le diste un precio a este cliente, distinto al de tu configuración"
 
 
 def pause_for_musician_takeover(conversation: AssistantConversation, now: datetime | None = None) -> None:
@@ -2183,6 +2182,11 @@ def mark_last_message_failed(conversation: AssistantConversation) -> None:
     _update_last_reply(conversation, delivery="failed")
 
 
+def note_attachments(conversation: AssistantConversation, attachments: list[dict[str, Any]], text: str) -> None:
+    """Qué fotos y videos salieron de verdad, y el texto que finalmente recibió el cliente."""
+    _update_last_reply(conversation, attachments=[dict(a) for a in attachments], text=text[:4000])
+
+
 def note_sent_ids(conversation: AssistantConversation, ids: list[str]) -> None:
     """Guarda los ids de WhatsApp de la última respuesta, para reconocerla si Meta avisa después que no llegó."""
     if ids:
@@ -2238,6 +2242,7 @@ def record_incoming_message(
     text: str,
     media_type: str = "text",
     unless_saved_since: datetime | None = None,
+    **extra: Any,
 ) -> AssistantConversation:
     """Guarda un mensaje del cliente sin procesarlo, para que nunca se pierda aunque el asistente no pueda atenderlo.
 
@@ -2265,7 +2270,7 @@ def record_incoming_message(
         for m in current_messages(conversation)
     )
     if not already_saved:
-        append_message(conversation, "client", text, media_type)
+        append_message(conversation, "client", text, media_type, **extra)
     return conversation
 
 
@@ -2439,10 +2444,12 @@ def process_assistant_turn(
     requested_profile_id=None,
     client_phone: str | None = None,
     client_name: str | None = None,
+    resume: PausedStretch | None = None,
 ) -> dict[str, Any]:
     """Procesa un turno de conversación del cliente (en el Simulador o por Webhook de WhatsApp).
 
     Siempre responde a un mensaje del cliente: el asistente nunca abre una conversación por su cuenta.
+    Con `resume`, el músico devolvió el chat y pidió retomarlo: se contesta lo ya guardado, sin un mensaje nuevo.
     Lanza `AssistantQuotaExceeded("audio")` si hay un audio y el músico no tiene cupo para transcribirlo.
     """
     # 0. En WhatsApp, un audio de un chat que el asistente va a ignorar (canal apagado, chat pausado o ignorado,
@@ -2477,8 +2484,8 @@ def process_assistant_turn(
             if not (message_text or "").strip():
                 message_text = "🎤 Audio" if understood else AUDIO_NOT_UNDERSTOOD
 
-    clean_text = (message_text or "").strip()
-    if not clean_text:
+    clean_text = (resume.pending_text if resume else message_text or "").strip()
+    if not clean_text and resume is None:
         raise HTTPException(status_code=400, detail="Envía un mensaje de texto o nota de voz.")
 
     # 2. Buscar o crear la conversación
@@ -2527,7 +2534,10 @@ def process_assistant_turn(
         _purge_stale_reservation_state(db, conversation)
 
     # Registrar el mensaje entrante del cliente
-    append_message(conversation, "client", clean_text, media_type)
+    if resume is None:
+        append_message(conversation, "client", clean_text, media_type)
+    else:
+        has_message_slot = True  # lo pide el músico: no cuenta como otro mensaje del cliente
     client_message_id = conversation.messages[-1]["id"]
     # Se guarda ya: el músico lo ve de inmediato y, mientras se prepara la respuesta, el chat no queda bloqueado.
     db.commit()
@@ -2697,6 +2707,7 @@ def process_assistant_turn(
                 conversation=conversation,
                 user_message=clean_text,
                 channel_type=channel_type,
+                resume=resume,
             )
         except AssistantQuotaExceeded:
             agent_res = None
@@ -2706,7 +2717,13 @@ def process_assistant_turn(
         agent_failed = agent_res is None
         if agent_res is not None:
             agent_link = agent_res.get("booking_link")
-            sent = finish(agent_res["reply"], agent_link, trace=agent_res.get("trace"))
+            attachments = (agent_res.get("whatsapp_actions") or {}).get("attachments")
+            sent = finish(
+                agent_res["reply"],
+                agent_link,
+                trace=agent_res.get("trace"),
+                **({"attachments": attachments} if attachments else {}),
+            )
             return {
                 "conversation": conversation,
                 "profile": profile,
@@ -2716,6 +2733,28 @@ def process_assistant_turn(
                 "booking_link_url": agent_res.get("booking_link_url"),
                 "whatsapp_actions": agent_res.get("whatsapp_actions") or {},
             }
+
+    if resume is not None and (not clean_text or resume.musician_wrote):
+        # Las reglas no leen lo que el músico habló con el cliente: podrían contradecirlo o repetir lo ya resuelto.
+        db.commit()
+        return {"conversation": conversation, "profile": profile, "reply": None, "quote": None, "booking_link": None}
+
+    now_lima = get_lima_now()
+    if (conversation.extracted_data or {}).get("callback_pending") and reply_path.answers_callback(clean_text):
+        # Se le preguntó cuándo llamarlo y ya lo dijo: el músico recibe el aviso.
+        conversation.extracted_data = {k: v for k, v in conversation.extracted_data.items() if k != "callback_pending"}
+        reason = reply_path.callback_reason(conversation, clean_text)
+        client_label = conversation.client_name or conversation.client_phone or "Chat"
+        escalate_to_musician(db, user=user, conversation=conversation, reason=reason, message=f"{client_label}: {reason}")
+        reply_text = "¡Listo! Ya le avisé al músico para que te llame."
+        sent = finish(reply_text, None)
+        return {
+            "conversation": conversation,
+            "profile": profile,
+            "reply": reply_text if sent else None,
+            "quote": None,
+            "booking_link": None,
+        }
 
     # 4. Actualizar datos extraídos acumulados en la conversación
     current_data = dict(conversation.extracted_data or {})
@@ -2791,6 +2830,7 @@ def process_assistant_turn(
             ev_date_obj,
             st_time_obj,
             et_time_obj,
+            config,
         )
         if availability_reason == CALENDAR_UNVERIFIED:
             calendar_unverified, availability_ok, availability_reason = True, None, None
@@ -2820,6 +2860,10 @@ def process_assistant_turn(
             extra_note = f"Para algo más económico te propongo *{option['package_name']}*."
         elif float(config.max_discount_amount or 0) > 0 or float(config.max_discount_percent or 0) > 0:
             asks_discount = True
+    path_step: str | None = None
+    if asks_discount and reply_path.step_action(config, "discount") != "auto":
+        asks_discount, path_step = False, "discount"  # la rebaja la ve el músico: no se descuenta nada
+        current_data.pop("requested_discount", None)
     if asks_discount:
         current_data["requested_discount"] = True
         # Desde lo guardado antes de este mensaje: si el motor con herramientas ya lo contó y falló, no se cuenta dos veces.
@@ -2910,12 +2954,22 @@ def process_assistant_turn(
         get_escalation_rules(config),
         guests_count=current_data.get("guests_count"),
         event_date=ev_date_obj,
+        config=config,
     )
     if calendar_unverified and not quote.get("out_of_coverage"):
         rules_reason = rules_reason or CALENDAR_UNVERIFIED
+    from app.services.assistant_agent import musician_offer
+
+    offered = musician_offer(conversation)
+    if offered and round(float(quote["final_price"] or 0), 2) not in offered:
+        rules_reason = rules_reason or MUSICIAN_PRICE_REASON
     handoff_reason = OUT_OF_COVERAGE_REASON if quote.get("out_of_coverage") else rules_reason
     if own_booking is not None:
         handoff_reason = rules_reason = None  # ya reservó y pagó ese show: no hay nada que derivar
+        quote["out_of_coverage"] = False
+    closed_name = closed_reason(config, ev_date_obj) if own_booking is None else None
+    if closed_name:
+        handoff_reason = rules_reason = None  # ese día no atiende: se ofrece otra fecha
         quote["out_of_coverage"] = False
     # El músico ya vio esta derivación y reactivó la IA: una pregunta suelta se contesta sin volver a derivar.
     handoff_seen = bool(
@@ -2924,6 +2978,35 @@ def process_assistant_turn(
         and not data_changed
         and (_classify_followup(clean_text) or match_faq(list_entries(db, profile.id), clean_text))
     )
+    data_complete = bool(
+        availability_ok is True
+        and ev_date_obj is not None
+        and st_time_obj is not None
+        and current_data.get("event_type")
+        and current_data.get("location_address")
+        and _has_district(current_data, profile, config)
+    )
+    # 7b. El camino que definió el músico. Una respuesta que él enseñó para esa pregunta va antes.
+    outcome: reply_path.Outcome | None = None
+    hide_price = reply_path.hides_price(config)
+    if not handoff_reason and own_booking is None and not closed_name and not current_data.get("date_conflict"):
+        asked = path_step is not None
+        if reply_path.wants_call(clean_text) and reply_path.step_action(config, "call") != "auto":
+            path_step, asked = "call", True
+        elif path_step is None and hide_price and reply_path.asks_price(clean_text):
+            path_step, asked = "price", True
+        elif path_step is None and data_complete and reply_path.step_action(config, "booking") != "auto":
+            path_step, asked = "booking", data_changed
+        if path_step and not (
+            path_step == "price" and match_faq(list_entries(db, profile.id), clean_text) is not None
+        ):
+            outcome = reply_path.run_step(
+                config, conversation, current_data, path_step, now=now_lima, asked_now=asked and resume is None
+            )
+        if outcome is not None and outcome.repeated:
+            outcome = None
+        conversation.extracted_data = dict(current_data)
+
     if handoff_reason and not handoff_seen:
         client_label = conversation.client_name or conversation.client_phone or "Chat"
         escalate_to_musician(
@@ -2939,14 +3022,17 @@ def process_assistant_turn(
         )
     elif handoff_seen:
         pass  # sin enlace automático: el precio de este evento lo acuerda el músico
-    elif (
-        availability_ok is True
-        and ev_date_obj is not None
-        and st_time_obj is not None
-        and current_data.get("event_type")
-        and current_data.get("location_address")
-        and _has_district(current_data, profile, config)
-    ):
+    elif outcome is not None:
+        if outcome.handoff:
+            client_label = conversation.client_name or conversation.client_phone or "Chat"
+            escalate_to_musician(
+                db,
+                user=user,
+                conversation=conversation,
+                reason=outcome.handoff,
+                message=f"Un cliente ({client_label}): {outcome.handoff}.",
+            )
+    elif data_complete and reply_path.step_action(config, "booking") == "auto":
         # ¡Tenemos todos los datos clave y el horario está libre! Generar el BookingLink pre-llenado en Chivapp
         booking_link = _create_or_update_prefilled_booking_link(
             db,
@@ -2961,7 +3047,8 @@ def process_assistant_turn(
         conversation.status = "link_sent"
 
     # 8. Generar respuesta del asistente y guardarla en el historial
-    reply_text = _build_assistant_reply(
+    first_reply = not any(isinstance(m, dict) and m.get("sender") == "assistant" for m in conversation.messages or [])
+    reply_text = _path_reply(profile, outcome) if outcome is not None else _build_assistant_reply(
         profile=profile,
         config=config,
         conversation=conversation,
@@ -2983,8 +3070,19 @@ def process_assistant_turn(
         ),
         # Si el motor con herramientas ya falló o se pasó de tiempo, el respaldo responde con plantillas, sin otra
         # llamada al modelo (acota el tiempo del turno y evita pagar dos veces).
-        allow_model=not agent_failed,
+        # Si el precio lo da el músico tampoco redacta el modelo: podría mencionarlo.
+        allow_model=not agent_failed and not hide_price,
+        closed_name=closed_name,
+        hide_price=hide_price,
     )
+    if first_reply and outcome is not None and not outcome.handoff:
+        reply_text = f"¡Hola! Gracias por escribir a **{profile.stage_name or 'nuestra agrupación'}**.\n\n{reply_text}"
+    if first_reply and conversation.status not in SILENT_STATUSES:
+        start_state = dict(conversation.extracted_data or {})
+        start = reply_path.run_step(config, conversation, start_state, "start", now=now_lima)
+        conversation.extracted_data = start_state
+        if start is not None and start.text and start.text not in reply_text:
+            reply_text = f"{reply_text}\n\n{start.text}"
 
     sent = finish(reply_text, booking_link)
 
@@ -2992,7 +3090,7 @@ def process_assistant_turn(
         "conversation": conversation,
         "profile": profile,
         "reply": reply_text if sent else None,
-        "quote": quote,
+        "quote": None if hide_price and booking_link is None else quote,
         "booking_link": booking_link,
         "booking_link_url": booking_link_url,
     }

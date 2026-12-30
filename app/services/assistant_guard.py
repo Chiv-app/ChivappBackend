@@ -52,7 +52,8 @@ def amounts_in(text: str) -> list[float]:
 
 # «te lo dejo en 400», «el total es 300»: montos sin moneda, que también son una promesa de precio.
 _BARE_AMOUNT = re.compile(
-    r"\b(?:dejo|dejamos|cobro|cobramos|cuesta|sale|saldr[ií]a|total|precio|tarifa|ser[ií]an?|es|son)\s+"
+    r"\b(?:dejo|dejamos|dejar(?:te)?(?:lo|la)?|dejar[ií]a|cobro|cobramos|cobrar(?:te)?|cobrar[ií]a|hago|hacemos|hacer(?:te)?(?:lo|la)?|"
+    r"quedar[ií]a|cuesta|sale|saldr[ií]a|total|precio|tarifa|ser[ií]an?|es|son)\s+"
     r"(?:(?:en|a|de|por|es|son|ser[ií]a)\s+){0,2}\*{0,2}(\d{3,5}|\d{1,3}(?:[.,]\d{3})+)\b(?![.,]?\d)"
     r"(?!\s*(?:personas|invitad|asistentes|canciones|temas|metros|km|m2|años|minutos|integrantes))",
     re.IGNORECASE,
@@ -73,6 +74,12 @@ def bare_amounts_in(text: str) -> list[float]:
     numbers = [_to_number(m.group(1)) for m in _BARE_AMOUNT.finditer(text or "")]
     # 2026, 2027…: casi siempre es el año del evento.
     return [n for n in numbers if n is not None and not 2020 <= n <= 2040]
+
+
+def musician_amounts(text: str) -> list[float]:
+    """Precios que el músico le escribió al cliente, también si mandó solo el número («400»)."""
+    only_number = re.fullmatch(r"\W*(\d{3,5})\W*", text or "")
+    return [*amounts_in(text), *bare_amounts_in(text), *([float(only_number.group(1))] if only_number else [])]
 
 
 def promise_problems(reply: str, allowed_numbers: set[float], tool_text: str) -> list[str]:

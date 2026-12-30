@@ -97,6 +97,9 @@ from app.services.assistant_usage import (
     release_whatsapp_message,
     get_user_usage,
 )
+from app.services.assistant_media import public_profile_url, send_attachments, undelivered_note
+from app.services.assistant_resume import hear_paused_audios, paused_stretch
+from app.services.assistant_path import get_reply_path
 from app.services.assistant_training import forget_conversation, get_escalation_rules, record_version
 from app.services.booking_notifications import notify_user
 from app.services.musician_assistant import (
@@ -112,6 +115,7 @@ from app.services.musician_assistant import (
     is_ignored_contact,
     mark_last_message_failed,
     mark_undelivered,
+    note_attachments,
     note_sent_ids,
     pause_for_musician_takeover,
     process_assistant_turn,
@@ -218,6 +222,9 @@ def _serialize_config_out(
         voice_examples=[str(e) for e in (config.voice_examples or [])],
         escalation_rules=EscalationRulesItem(**get_escalation_rules(config)),
         negotiation_rules=NegotiationRulesItem(**dict(config.negotiation_rules or {})),
+        special_dates=list(config.special_dates or []),
+        reply_path=get_reply_path(config),
+        contact_phone=getattr(profile.user, "phone", None),
         coverage_center_lat=(
             config.coverage_center_lat
             if config.coverage_center_lat is not None
@@ -395,6 +402,10 @@ def update_assistant_config(
         config.escalation_rules = payload.escalation_rules.model_dump()
     if payload.negotiation_rules is not None:
         config.negotiation_rules = payload.negotiation_rules.model_dump()
+    if payload.special_dates is not None:
+        config.special_dates = [d.model_dump(mode="json") for d in payload.special_dates]
+    if payload.reply_path is not None:
+        config.reply_path = payload.reply_path.model_dump()
     if payload.coverage_center_lat is not None and payload.coverage_center_lng is not None:
         config.coverage_center_lat = payload.coverage_center_lat
         config.coverage_center_lng = payload.coverage_center_lng
@@ -932,6 +943,84 @@ def update_assistant_conversation_status(
     return _serialize_conversation(conv, blocked)
 
 
+@router.post("/assistant/conversations/{conversation_id}/resume", response_model=AssistantConversationOut)
+def resume_conversation_now(
+    conversation_id: UUID,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """Devuelve el chat a la IA y hace que retome ya, con todo lo que se habló mientras estaba en pausa."""
+    _assert_musician_user(current_user)
+    conv = _own_conversation(db, current_user, conversation_id)
+    address = conversation_address(conv)
+    if conv.channel != "whatsapp" or not address:
+        raise HTTPException(status_code=422, detail="Solo se puede retomar un chat de WhatsApp.")
+    channel = get_or_create_whatsapp_channel(db, current_user)
+    if is_ignored_contact(db, current_user, channel, address):
+        raise HTTPException(status_code=409, detail="Elegiste que tu asistente no le responda a esta persona.")
+    profile = conv.profile or resolve_active_profile(db, current_user)
+    if profile is None or profile.status != ProfileStatus.published:
+        raise HTTPException(status_code=409, detail="Publica tu perfil para que tu asistente pueda responder.")
+    if channel.admin_paused:
+        raise HTTPException(status_code=409, detail="Tu asistente está pausado por Chivapp. Escríbenos para reactivarlo.")
+    if not channel.is_active or not get_or_create_assistant_config(db, profile).enabled:
+        raise HTTPException(status_code=409, detail="Tu IA está apagada. Enciéndela para que responda.")
+    access_token = decrypt_whatsapp_token(channel.access_token_encrypted)
+    if not channel.phone_number_id or not access_token:
+        raise HTTPException(status_code=409, detail="Conecta tu WhatsApp para que tu asistente pueda responder.")
+    if not is_reply_window_open(conv):
+        raise HTTPException(status_code=409, detail=WINDOW_EXPIRED_MESSAGE)
+
+    user_id = current_user.id
+    chat = {"user_id": user_id, "client_phone": address}
+    if not whatsapp_queue.try_lock_chat(db, **chat):
+        raise HTTPException(status_code=409, detail="Tu asistente ya está respondiendo en este chat.")
+    try:
+        db.refresh(conv)
+        if paused_stretch(conv).already_answered:
+            raise HTTPException(status_code=409, detail="Tu asistente ya respondió: ahora le toca escribir al cliente.")
+        hear_paused_audios(
+            db,
+            user_id=user_id,
+            conversation=conv,
+            download=lambda media_id: _download_whatsapp_audio_base64(media_id, access_token),
+        )
+        whatsapp_queue.renew_chat(db, **chat)
+        db.refresh(conv)
+        stretch = paused_stretch(conv)
+        if stretch.unreadable:
+            raise HTTPException(
+                status_code=409,
+                detail="Lo último que envió el cliente es un audio, una foto o un archivo que tu asistente no puede "
+                "revisar. Respóndele tú.",
+            )
+        reactivate_conversation(conv)
+        db.commit()
+        turn_res = process_assistant_turn(
+            db, user=current_user, channel_type="whatsapp", conversation_id=conv.id, client_phone=address, resume=stretch
+        )
+        if not turn_res.get("reply"):
+            raise HTTPException(
+                status_code=409,
+                detail="Tu asistente quedó atento, pero no pudo retomar la conversación ahora. Escríbele tú o espera a "
+                "que el cliente responda."
+                if turn_res["conversation"].status not in SILENT_STATUSES
+                else "Escribiste o pausaste el chat mientras tu asistente preparaba la respuesta: no envió nada.",
+            )
+        sent = _finish_whatsapp_turn(db, user=current_user, channel=channel, turn_res=turn_res, from_phone=address)
+        if not sent:
+            raise HTTPException(
+                status_code=502, detail="WhatsApp no aceptó la respuesta y el cliente no la recibió. Inténtalo de nuevo."
+            )
+    finally:
+        db.rollback()
+        whatsapp_queue.unlock_chat(db, **chat)
+        # Lo que el cliente escribió mientras tanto esperaba a que se soltara el chat.
+        _attend_chat(db, ChatJob(user_id, address, conv.client_name or UNNAMED_CLIENT))
+    conv = _own_conversation(db, current_user, conversation_id)
+    return _serialize_conversation(conv, blocked_keys(get_or_create_whatsapp_channel(db, current_user)))
+
+
 def _block_conversation(channel: MusicianWhatsAppChannel, conv: AssistantConversation) -> None:
     keys = conversation_keys(conv)
     if not keys & blocked_keys(channel):
@@ -1183,6 +1272,13 @@ def _finish_whatsapp_turn(
         frontend_base = (getattr(settings, "FRONTEND_URL", None) or "https://chiv.app").rstrip("/")
         booking_link_url = f"{frontend_base}/p/{link_obj.token}"
     access_token = decrypt_whatsapp_token(channel.access_token_encrypted)
+    attachments = [dict(a) for a in (turn_res.get("whatsapp_actions") or {}).get("attachments") or []]
+    if attachments and access_token:
+        if not send_attachments(
+            attachments, phone_number_id=channel.phone_number_id, access_token=access_token, to_phone=from_phone
+        ):
+            reply_text = f"{reply_text}\n\n{undelivered_note(public_profile_url(turn_res.get('profile')))}"
+            note_attachments(turn_res["conversation"], attachments, reply_text)
     reset_send_error()
     if access_token:
         ok = dispatch_assistant_whatsapp_reply(
@@ -1216,11 +1312,12 @@ def _store_unattended_message(
     text: str,
     media_type: str = "text",
     notice: str | None = None,
+    **extra: Any,
 ) -> None:
     """Guarda en el chat un mensaje que el asistente no pudo atender y, si corresponde, le pide al cliente que escriba."""
     can_reply = bool(notice) and not whatsapp_will_stay_silent(db, user, from_phone)
     conversation = record_incoming_message(
-        db, user=user, client_phone=from_phone, client_name=client_name, text=text, media_type=media_type
+        db, user=user, client_phone=from_phone, client_name=client_name, text=text, media_type=media_type, **extra
     )
     if can_reply:
         access_token = decrypt_whatsapp_token(channel.access_token_encrypted)
@@ -1620,6 +1717,8 @@ def _receive_whatsapp_message(
                 client_name=client_name,
                 text="🎤 Audio",
                 media_type="audio",
+                # Para escucharlo si el músico le pide a la IA que retome el chat.
+                **({"wa_media_id": str(audio_obj["id"])} if audio_obj.get("id") else {}),
             )
             processed_results.append({"type": "audio_not_attended", "client_phone": from_phone})
             return

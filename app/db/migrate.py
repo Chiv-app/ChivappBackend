@@ -952,6 +952,12 @@ WHATSAPP_CONTACT_STATEMENTS = [
 ]
 MIGRATION_STATEMENTS += WHATSAPP_CONTACT_STATEMENTS
 
+# Fechas especiales y camino de respuesta que define el músico (misma versión de Alembic: d9e0f1a2b3c4).
+MIGRATION_STATEMENTS += [
+    "ALTER TABLE musician_assistant_config ADD COLUMN IF NOT EXISTS special_dates JSONB NOT NULL DEFAULT '[]'::jsonb",
+    "ALTER TABLE musician_assistant_config ADD COLUMN IF NOT EXISTS reply_path JSONB NOT NULL DEFAULT '{}'::jsonb",
+]
+
 PERFORMANCE_INDEX_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS ix_notification_user_created ON notification (user_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS ix_notification_user_unread ON notification (user_id) WHERE is_read = false",

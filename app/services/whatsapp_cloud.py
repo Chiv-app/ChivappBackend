@@ -408,18 +408,43 @@ def send_location_request_message(
     return True
 
 
+def upload_image(*, phone_number_id: str, access_token: str | None, content: bytes) -> str | None:
+    """Sube un JPG a WhatsApp y devuelve su id. None si no lo aceptó.
+
+    Con un enlace, Meta descarga la foto después de aceptar el mensaje: si no puede, nadie se entera a tiempo.
+    """
+    if not phone_number_id or not access_token:
+        return None
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(
+                _graph_messages_url(phone_number_id).removesuffix("messages") + "media",
+                headers={"Authorization": f"Bearer {access_token}"},
+                data={"messaging_product": "whatsapp", "type": "image/jpeg"},
+                files={"file": ("foto.jpg", content, "image/jpeg")},
+            )
+        if resp.status_code >= 400:
+            logger.warning("WhatsApp no aceptó una foto (HTTP %s): %s", resp.status_code, (resp.text or "")[:300])
+            return None
+        return str(resp.json().get("id") or "") or None
+    except Exception as exc:
+        logger.warning("No se pudo subir una foto a WhatsApp: %s", exc)
+        return None
+
+
 def send_image_message(
     *,
     phone_number_id: str,
     access_token: str | None,
     to_phone: str,
-    image_url: str,
+    image_url: str | None = None,
+    media_id: str | None = None,
     caption: str | None = None,
 ) -> bool:
-    """Envía una imagen pública al cliente por WhatsApp Cloud API."""
-    if not to_phone or not image_url:
+    """Envía una imagen: una pública (`image_url`) o una ya subida a WhatsApp (`media_id`)."""
+    if not to_phone or not (image_url or media_id):
         return False
-    image_obj: dict[str, Any] = {"link": image_url}
+    image_obj: dict[str, Any] = {"id": media_id} if media_id else {"link": image_url}
     if caption:
         image_obj["caption"] = caption[:1024]
     return _post_whatsapp_payload(
@@ -447,19 +472,8 @@ def dispatch_assistant_whatsapp_reply(
     """Orquesta el envío enriquecido por WhatsApp según las acciones del turno del asistente."""
     actions = whatsapp_actions or {}
 
-    # 1. Si el asistente decidió enviar fotos del portafolio, las enviamos primero (máx. 3).
-    photos = actions.get("photos") or []
-    for idx, photo in enumerate(photos[:3]):
-        if isinstance(photo, dict) and photo.get("url"):
-            send_image_message(
-                phone_number_id=phone_number_id,
-                access_token=access_token,
-                to_phone=to_phone,
-                image_url=str(photo["url"]),
-                caption=str(photo.get("caption") or "") or None if idx == 0 else None,
-            )
-
-    # 2. Enlace de reserva/pago -> botón nativo CTA URL
+    # Las fotos y videos van antes, con `assistant_media.send_attachments`.
+    # 1. Enlace de reserva/pago -> botón nativo CTA URL
     if booking_link_url:
         return send_cta_url_message(
             phone_number_id=phone_number_id,
@@ -470,7 +484,7 @@ def dispatch_assistant_whatsapp_reply(
             url=booking_link_url,
         )
 
-    # 3. Lista interactiva (p. ej. paquetes o tipos de evento)
+    # 2. Lista interactiva (p. ej. paquetes o tipos de evento)
     interactive_list = actions.get("list")
     if isinstance(interactive_list, dict) and interactive_list.get("rows"):
         return send_list_message(
@@ -484,7 +498,7 @@ def dispatch_assistant_whatsapp_reply(
             footer_text=str(interactive_list.get("footer") or "") or None,
         )
 
-    # 4. Solicitud nativa de ubicación GPS cuando solo falta la dirección
+    # 3. Solicitud nativa de ubicación GPS cuando solo falta la dirección
     if actions.get("request_location"):
         return send_location_request_message(
             phone_number_id=phone_number_id,
@@ -493,7 +507,7 @@ def dispatch_assistant_whatsapp_reply(
             body_text=reply_text,
         )
 
-    # 5. Botones de respuesta rápida (máx. 3)
+    # 4. Botones de respuesta rápida (máx. 3)
     buttons = actions.get("buttons")
     if isinstance(buttons, list) and buttons:
         return send_reply_buttons_message(
@@ -504,7 +518,7 @@ def dispatch_assistant_whatsapp_reply(
             buttons=buttons,
         )
 
-    # 6. Fallback estándar: texto con vista previa de enlaces
+    # 5. Fallback estándar: texto con vista previa de enlaces
     return send_text_message(
         phone_number_id=phone_number_id,
         access_token=access_token,
